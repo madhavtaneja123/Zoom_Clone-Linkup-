@@ -275,6 +275,30 @@ def test_guest_join_validation_tokens_no_duplicate_and_ws(client: TestClient) ->
         db.close()
 
 
+def test_websocket_rejects_disallowed_origin(client: TestClient) -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    inst = client.post("/meetings/instant", json={"title": "Origin Test"}).json()
+    code = inst["meeting_code"]
+    token = inst["host_token"]
+
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(
+            f"/ws/meetings/{code}?token={token}",
+            headers={"origin": "https://evil.example.com"},
+        ):
+            pass
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
 def test_host_controls_cohost_handoff_and_remove_blocks_reconnect(client: TestClient) -> None:
     inst = client.post("/meetings/instant", json={"title": "Controls Room"}).json()
     code = inst["meeting_code"]
@@ -366,6 +390,182 @@ def test_host_controls_cohost_handoff_and_remove_blocks_reconnect(client: TestCl
     assert reconnect.status_code == 403
 
     # Cleanup
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_websocket_rejects_disallowed_origin(client: TestClient) -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    inst = client.post("/meetings/instant", json={"title": "Origin Test"}).json()
+    code = inst["meeting_code"]
+    token = inst["host_token"]
+
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(
+            f"/ws/meetings/{code}?token={token}",
+            headers={"origin": "https://evil.example.com"},
+        ):
+            pass
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_chat_controls_enforcement_persistence_and_ws(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Chat Controls Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+    assert inst["chat_enabled"] is True
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Guest A"}).json()
+    g2 = client.post(f"/meetings/{code}/join", json={"display_name": "Guest B"}).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+    g2_token = g2["token"]
+    assert g1["participant"]["can_chat"] is True
+
+    # 1. Guest cannot call host chat controls -> 403
+    assert (
+        client.post(f"/meetings/{code}/chat-toggle", headers={"X-Room-Token": g1_token}).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/chat",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+
+    # 2. Guest A can send when chat_enabled and can_chat are both True
+    msg1 = client.post(
+        f"/meetings/{code}/messages",
+        json={"content": "Hello everyone!"},
+        headers={"X-Room-Token": g1_token},
+    )
+    assert msg1.status_code == 201
+    assert msg1.json()["content"] == "Hello everyone!"
+
+    # 3. Host disables chat for everyone -> Guest A blocked (403), Host still allowed (201)
+    with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws:
+        _ = ws.receive_json()  # initial participants_update
+
+        toggle_off = client.post(
+            f"/meetings/{code}/chat-toggle", headers={"X-Room-Token": host_token}
+        )
+        assert toggle_off.status_code == 200
+        assert toggle_off.json()["chat_enabled"] is False
+
+        ws_event = ws.receive_json()
+        assert ws_event["type"] == "chat_settings_update"
+        assert ws_event["chat_enabled"] is False
+
+        blocked_global = client.post(
+            f"/meetings/{code}/messages",
+            json={"content": "Blocked msg"},
+            headers={"X-Room-Token": g1_token},
+        )
+        assert blocked_global.status_code == 403
+
+        host_msg = client.post(
+            f"/meetings/{code}/messages",
+            json={"content": "Host announcement"},
+            headers={"X-Room-Token": host_token},
+        )
+        assert host_msg.status_code == 201
+        ws_chat = ws.receive_json()
+        assert ws_chat["type"] == "chat_message"
+        assert ws_chat["message"]["content"] == "Host announcement"
+
+        # 4. Host re-enables global chat, then disables chat for Guest A only
+        assert (
+            client.post(f"/meetings/{code}/chat-toggle", headers={"X-Room-Token": host_token}).json()[
+                "chat_enabled"
+            ]
+            is True
+        )
+        assert ws.receive_json()["type"] == "chat_settings_update"
+
+        disable_g1 = client.post(
+            f"/meetings/{code}/participants/{g1_id}/chat",
+            headers={"X-Room-Token": host_token},
+        )
+        assert disable_g1.status_code == 200
+        assert disable_g1.json()["can_chat"] is False
+
+        ws_p_update = ws.receive_json()
+        assert ws_p_update["type"] == "participants_update"
+
+        # Guest A is blocked (403), Guest B can still send (201)
+        assert (
+            client.post(
+                f"/meetings/{code}/messages",
+                json={"content": "Still blocked"},
+                headers={"X-Room-Token": g1_token},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                f"/meetings/{code}/messages",
+                json={"content": "Guest B here"},
+                headers={"X-Room-Token": g2_token},
+            ).status_code
+            == 201
+        )
+
+    # 5. Settings & messages survive refresh/reconnect
+    with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_reconnected:
+        rejoined = ws_reconnected.receive_json()
+        assert rejoined["type"] == "participants_update"
+        g1_after = next(p for p in rejoined["participants"] if p["id"] == g1_id)
+        assert g1_after["can_chat"] is False
+
+    detail = client.get(f"/meetings/{code}").json()
+    assert detail["chat_enabled"] is True
+    assert [m["content"] for m in detail["messages"]] == [
+        "Hello everyone!",
+        "Host announcement",
+        "Guest B here",
+    ]
+
+    # Cleanup
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_websocket_rejects_disallowed_origin(client: TestClient) -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    inst = client.post("/meetings/instant", json={"title": "Origin Test"}).json()
+    code = inst["meeting_code"]
+    token = inst["host_token"]
+
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(
+            f"/ws/meetings/{code}?token={token}",
+            headers={"origin": "https://evil.example.com"},
+        ):
+            pass
+
     db = SessionLocal()
     try:
         m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))

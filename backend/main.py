@@ -1,3 +1,4 @@
+import os
 import re
 import secrets
 from contextlib import asynccontextmanager
@@ -19,8 +20,10 @@ from sqlalchemy.orm import Session, joinedload
 
 from backend.database import Base, SessionLocal, engine, get_db
 from backend.deps import get_current_user
-from backend.models import Meeting, Participant, User
+from backend.models import ChatMessage, Meeting, Participant, User
 from backend.schemas import (
+    ChatMessageCreate,
+    ChatMessageOut,
     InstantMeetingCreate,
     JoinMeetingRequest,
     MeetingDetailOut,
@@ -40,14 +43,30 @@ async def lifespan(_app: FastAPI):
     """Initialize database tables and seed idempotent mock data on startup."""
     Base.metadata.create_all(bind=engine)
     with engine.begin() as conn:
-        cols = [
+        p_cols = [
             row[1]
             for row in conn.execute(text("PRAGMA table_info(participants)")).fetchall()
         ]
-        if "is_removed" not in cols:
+        if "is_removed" not in p_cols:
             conn.execute(
                 text(
                     "ALTER TABLE participants ADD COLUMN is_removed BOOLEAN NOT NULL DEFAULT 0"
+                )
+            )
+        if "can_chat" not in p_cols:
+            conn.execute(
+                text(
+                    "ALTER TABLE participants ADD COLUMN can_chat BOOLEAN NOT NULL DEFAULT 1"
+                )
+            )
+        m_cols = [
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info(meetings)")).fetchall()
+        ]
+        if "chat_enabled" not in m_cols:
+            conn.execute(
+                text(
+                    "ALTER TABLE meetings ADD COLUMN chat_enabled BOOLEAN NOT NULL DEFAULT 1"
                 )
             )
     db = SessionLocal()
@@ -65,10 +84,22 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Allow Next.js local dev server to call the FastAPI backend
+def _parse_allowed_origins() -> list[str]:
+    raw = os.environ.get(
+        "CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
+    )
+    origins = {
+        o.strip().rstrip("/") for o in raw.split(",") if o.strip()
+    }
+    origins.update({"http://localhost:3000", "http://127.0.0.1:3000"})
+    return sorted(origins)
+
+
+ALLOWED_ORIGINS = _parse_allowed_origins()
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -188,6 +219,7 @@ def _to_meeting_out(meeting: Meeting) -> MeetingOut:
         duration_minutes=meeting.duration_minutes,
         started_at=meeting.started_at,
         ended_at=meeting.ended_at,
+        chat_enabled=meeting.chat_enabled,
         created_at=meeting.created_at,
         host=UserOut.model_validate(meeting.host),
         participant_count=len(active),
@@ -199,9 +231,11 @@ def _to_meeting_detail_out(
 ) -> MeetingDetailOut:
     base = _to_meeting_out(meeting)
     active = _active_participants(meeting)
+    sorted_msgs = sorted(meeting.messages, key=lambda m: m.created_at)
     return MeetingDetailOut(
         **base.model_dump(),
         participants=[ParticipantOut.model_validate(p) for p in active],
+        messages=[ChatMessageOut.model_validate(m) for m in sorted_msgs],
         host_token=host_token,
     )
 
@@ -210,7 +244,11 @@ def _load_meeting_or_404(db: Session, meeting_code: str) -> Meeting:
     normalized = _normalize_and_validate_code(meeting_code)
     stmt = (
         select(Meeting)
-        .options(joinedload(Meeting.host), joinedload(Meeting.participants))
+        .options(
+            joinedload(Meeting.host),
+            joinedload(Meeting.participants),
+            joinedload(Meeting.messages),
+        )
         .where(Meeting.meeting_code == normalized)
     )
     meeting = db.scalars(stmt).unique().first()
@@ -772,6 +810,163 @@ async def assign_cohost(
     return ParticipantOut.model_validate(target)
 
 
+@app.get("/meetings/{meeting_code}/messages", response_model=list[ChatMessageOut])
+def list_chat_messages(
+    meeting_code: str, db: Session = Depends(get_db)
+) -> list[ChatMessageOut]:
+    """Return chat messages for a meeting ordered chronologically."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+    sorted_msgs = sorted(meeting.messages, key=lambda m: m.created_at)
+    return [ChatMessageOut.model_validate(m) for m in sorted_msgs]
+
+
+@app.post(
+    "/meetings/{meeting_code}/messages",
+    response_model=ChatMessageOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def send_chat_message(
+    meeting_code: str,
+    payload: ChatMessageCreate,
+    x_room_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> ChatMessageOut:
+    """Send a chat message; host can always send, guests require chat_enabled and can_chat."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+    if meeting.status == "ended":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot send messages in an ended meeting.",
+        )
+
+    if not x_room_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing room token.",
+        )
+
+    try:
+        claims = verify_room_token(x_room_token)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
+        ) from exc
+
+    if claims.get("meeting_code") != meeting.meeting_code:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Token does not match this meeting.",
+        )
+
+    actor = db.get(Participant, claims.get("participant_id"))
+    if actor is None or actor.is_removed or actor.left_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are no longer active in this meeting.",
+        )
+
+    acting_host = _acting_host_participant(meeting)
+    is_acting_host = (
+        (claims.get("role") == "host" and actor.role == "host")
+        or (
+            claims.get("role") == "cohost"
+            and actor.role == "cohost"
+            and acting_host is not None
+            and acting_host.id == actor.id
+        )
+    )
+
+    if not is_acting_host:
+        if not meeting.chat_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Chat is currently disabled for everyone by the host.",
+            )
+        if not actor.can_chat:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Your chat permission has been disabled by the host.",
+            )
+
+    msg = ChatMessage(
+        meeting_id=meeting.id,
+        participant_id=actor.id,
+        sender_name=actor.display_name,
+        sender_role=actor.role,
+        content=payload.content,
+    )
+    db.add(msg)
+    db.commit()
+    db.refresh(msg)
+
+    out = ChatMessageOut.model_validate(msg)
+    await manager.broadcast(
+        meeting.meeting_code,
+        {"type": "chat_message", "message": out.model_dump(mode="json")},
+    )
+    return out
+
+
+@app.post("/meetings/{meeting_code}/chat-toggle")
+async def toggle_meeting_chat(
+    meeting_code: str,
+    x_room_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, bool]:
+    """Host-only: toggle chat_enabled for everyone in the meeting."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+    _authorize_host_action(db, meeting, x_room_token, current_user)
+
+    meeting.chat_enabled = not meeting.chat_enabled
+    db.commit()
+
+    await manager.broadcast(
+        meeting.meeting_code,
+        {"type": "chat_settings_update", "chat_enabled": meeting.chat_enabled},
+    )
+    return {"chat_enabled": meeting.chat_enabled}
+
+
+@app.post(
+    "/meetings/{meeting_code}/participants/{participant_id}/chat",
+    response_model=ParticipantOut,
+)
+async def toggle_participant_chat(
+    meeting_code: str,
+    participant_id: int,
+    x_room_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ParticipantOut:
+    """Host-only: enable or disable chat for a specific participant."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+    _authorize_host_action(db, meeting, x_room_token, current_user)
+
+    target = db.get(Participant, participant_id)
+    if (
+        target is None
+        or target.meeting_id != meeting.id
+        or target.is_removed
+        or target.left_at is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active participant not found in this meeting.",
+        )
+    if target.role == "host" and target.user_id == meeting.host_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot disable chat for the meeting host.",
+        )
+
+    target.can_chat = not target.can_chat
+    db.commit()
+    db.refresh(target)
+    await _broadcast_participants(db, meeting.meeting_code)
+    return ParticipantOut.model_validate(target)
+
+
 @app.post("/meetings/{meeting_code}/end", response_model=MeetingOut)
 async def end_meeting_for_all(
     meeting_code: str,
@@ -818,6 +1013,11 @@ async def meeting_websocket(
     token: str = Query(...),
 ) -> None:
     """Stream live participant join/leave updates for a meeting room."""
+    origin = websocket.headers.get("origin")
+    if origin and origin.rstrip("/") not in ALLOWED_ORIGINS:
+        await websocket.close(code=4003)
+        return
+
     try:
         normalized = _normalize_and_validate_code(meeting_code)
         claims = verify_room_token(token)

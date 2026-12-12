@@ -43,11 +43,15 @@ class Meeting(Base):
     duration_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    chat_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     host: Mapped["User"] = relationship("User", back_populates="hosted_meetings")
     participants: Mapped[list["Participant"]] = relationship(
         "Participant", back_populates="meeting", cascade="all, delete-orphan"
+    )
+    messages: Mapped[list["ChatMessage"]] = relationship(
+        "ChatMessage", back_populates="meeting", cascade="all, delete-orphan"
     )
 
 
@@ -62,8 +66,23 @@ class Participant(Base):
     is_muted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_mock: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_removed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    can_chat: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     joined_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     meeting: Mapped["Meeting"] = relationship("Meeting", back_populates="participants")
     user: Mapped["User | None"] = relationship("User", back_populates="participations")
+
+
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    meeting_id: Mapped[int] = mapped_column(Integer, ForeignKey("meetings.id"), nullable=False, index=True)
+    participant_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("participants.id"), nullable=True)
+    sender_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    sender_role: Mapped[str] = mapped_column(String(20), nullable=False, default="participant")
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    meeting: Mapped["Meeting"] = relationship("Meeting", back_populates="messages")

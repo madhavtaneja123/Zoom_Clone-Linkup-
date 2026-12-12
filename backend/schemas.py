@@ -70,6 +70,7 @@ class ParticipantOut(BaseModel):
     is_muted: bool
     is_mock: bool
     is_removed: bool = False
+    can_chat: bool = True
     joined_at: datetime
     left_at: datetime | None = None
 
@@ -88,13 +89,39 @@ class MeetingOut(BaseModel):
     duration_minutes: int
     started_at: datetime | None = None
     ended_at: datetime | None = None
+    chat_enabled: bool = True
     created_at: datetime
     host: UserOut
     participant_count: int = 0
 
 
+class ChatMessageCreate(BaseModel):
+    content: str = Field(..., max_length=1000)
+
+    @field_validator("content")
+    @classmethod
+    def content_must_not_be_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Message cannot be empty.")
+        return cleaned
+
+
+class ChatMessageOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    meeting_id: int
+    participant_id: int | None = None
+    sender_name: str
+    sender_role: str
+    content: str
+    created_at: datetime
+
+
 class MeetingDetailOut(MeetingOut):
     participants: list[ParticipantOut] = []
+    messages: list[ChatMessageOut] = []
     host_token: str | None = None
 
 
