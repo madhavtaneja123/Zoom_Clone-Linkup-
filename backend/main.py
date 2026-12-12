@@ -459,6 +459,12 @@ async def join_meeting_as_guest(
             detail="This meeting has already ended.",
         )
 
+    if len(_active_participants(meeting)) >= 50 and not x_room_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Meeting is full (maximum 50 participants).",
+        )
+
     participant: Participant | None = None
     if x_room_token:
         try:
@@ -531,6 +537,12 @@ async def issue_host_token(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This meeting has already ended.",
+        )
+
+    if len(_active_participants(meeting)) >= 50 and not x_room_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Meeting is full (maximum 50 participants).",
         )
 
     now = datetime.now(timezone.utc)

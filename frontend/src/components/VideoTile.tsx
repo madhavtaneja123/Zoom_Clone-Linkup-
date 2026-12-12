@@ -24,8 +24,9 @@ export function VideoTile({
 
   useEffect(() => {
     const el = videoRef.current;
-    if (!el) return;
+    if (!el || !stream) return;
     el.srcObject = stream;
+    el.play().catch(() => {});
   }, [stream, isVideoOn]);
 
   const hasVideo = Boolean(

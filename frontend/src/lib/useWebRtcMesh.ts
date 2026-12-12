@@ -13,6 +13,8 @@ const ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun1.l.google.com:19302" },
 ];
 
+const MAX_RTC_PEERS = 4;
+
 export function useWebRtcMesh({
   wsRef,
   selfId,
@@ -72,10 +74,12 @@ export function useWebRtcMesh({
       };
 
       pc.ontrack = (event) => {
-        const [stream] = event.streams;
-        if (stream) {
-          setRemoteStreams((prev) => ({ ...prev, [peerId]: stream }));
-        }
+        const incomingStream =
+          event.streams[0] ?? new MediaStream([event.track]);
+        setRemoteStreams((prev) => ({
+          ...prev,
+          [peerId]: new MediaStream(incomingStream.getTracks()),
+        }));
       };
 
       pc.onconnectionstatechange = () => {
@@ -93,13 +97,13 @@ export function useWebRtcMesh({
     [localStream, sendSignal, closePeer]
   );
 
-  // Sync peer connections with active non-mock participants
+  // Sync peer connections with active non-mock participants (capped at MAX_RTC_PEERS)
   useEffect(() => {
     if (!enabled || !selfId) return;
 
-    const realPeers = participants.filter(
-      (p) => p.id !== selfId && !p.is_mock
-    );
+    const realPeers = participants
+      .filter((p) => p.id !== selfId && !p.is_mock)
+      .slice(0, MAX_RTC_PEERS);
     const activeIds = new Set(realPeers.map((p) => p.id));
 
     // Close peers that left
@@ -121,12 +125,13 @@ export function useWebRtcMesh({
     });
   }, [enabled, selfId, participants, getOrCreatePeer, sendSignal, closePeer]);
 
-  // Update tracks on existing peer connections when localStream changes
+  // Update tracks on existing peer connections and renegotiate when localStream changes
   useEffect(() => {
     if (!enabled) return;
     peersRef.current.forEach((pc, peerId) => {
       const senders = pc.getSenders();
       const tracks = localStream ? localStream.getTracks() : [];
+      let needsRenegotiation = false;
 
       tracks.forEach((track) => {
         const existingSender = senders.find(
@@ -136,10 +141,14 @@ export function useWebRtcMesh({
           existingSender.replaceTrack(track).catch(() => {});
         } else if (localStream) {
           pc.addTrack(track, localStream);
+          needsRenegotiation = true;
         }
       });
 
-      if (selfId && selfId < peerId && pc.signalingState === "stable") {
+      if (
+        (needsRenegotiation || (selfId && selfId < peerId)) &&
+        pc.signalingState === "stable"
+      ) {
         pc.createOffer()
           .then((offer) => pc.setLocalDescription(offer).then(() => offer))
           .then((offer) => sendSignal(peerId, { sdp: offer }))
@@ -155,6 +164,14 @@ export function useWebRtcMesh({
 
       try {
         if (signal.sdp) {
+          if (signal.sdp.type === "offer" && pc.signalingState !== "stable") {
+            // Polite peer (higher ID) rolls back local offer to accept remote offer
+            if (selfId > fromId) {
+              await pc.setLocalDescription({ type: "rollback" });
+            } else {
+              return;
+            }
+          }
           await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
           if (signal.sdp.type === "offer") {
             const answer = await pc.createAnswer();
