@@ -682,6 +682,8 @@ async def toggle_participant_mute(
             detail="Cannot modify participants in an ended meeting.",
         )
 
+    is_acting_host = False
+    actor_id: int | None = None
     if x_room_token:
         try:
             claims = verify_room_token(x_room_token)
@@ -700,6 +702,9 @@ async def toggle_participant_mute(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You were removed from this meeting.",
             )
+        actor_id = actor.id
+        acting_host = _acting_host_participant(meeting)
+        is_acting_host = acting_host is not None and acting_host.id == actor.id
 
     target = db.get(Participant, participant_id)
     if (
@@ -712,6 +717,18 @@ async def toggle_participant_mute(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Active participant not found in this meeting.",
         )
+
+    if actor_id is not None and actor_id != target.id:
+        if not is_acting_host:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the host can mute or unmute other participants.",
+            )
+        if target.role == "host" and target.user_id == meeting.host_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Participants cannot mute the meeting host.",
+            )
 
     target.is_muted = not target.is_muted
     db.commit()

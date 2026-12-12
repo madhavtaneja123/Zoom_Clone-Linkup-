@@ -869,18 +869,20 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
                         </div>
                       </div>
 
-                      {/* Mute/Unmute button visible to everyone */}
-                      <button
-                        type="button"
-                        onClick={() => handleToggleParticipantMute(p.id)}
-                        className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                          p.is_muted
-                            ? "bg-red-500/20 text-red-200 hover:bg-red-500/35"
-                            : "bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/35"
-                        }`}
-                      >
-                        {p.is_muted ? "Unmute" : "Mute"}
-                      </button>
+                      {/* Mute/Unmute button: self always, or others only for host/acting-host */}
+                      {(isSelf || (hasHostControl && !isParticipantHost)) && (
+                        <button
+                          type="button"
+                          onClick={() => handleToggleParticipantMute(p.id)}
+                          className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                            p.is_muted
+                              ? "bg-red-500/20 text-red-200 hover:bg-red-500/35"
+                              : "bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/35"
+                          }`}
+                        >
+                          {p.is_muted ? "Unmute" : "Mute"}
+                        </button>
+                      )}
                     </div>
 
                     {/* Host-only actions per participant */}

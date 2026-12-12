@@ -529,10 +529,34 @@ def test_host_controls_cohost_handoff_and_remove_blocks_reconnect(client: TestCl
         == 403
     )
 
-    # 2. Any participant can toggle mute on a participant
+    # 2. Participant can mute self, cannot mute another participant or host -> 403
+    self_mute = client.post(
+        f"/meetings/{code}/participants/{g1_id}/mute",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert self_mute.status_code == 200
+    assert self_mute.json()["is_muted"] is True
+
+    host_id = inst["participants"][0]["id"]
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{host_id}/mute",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g2_id}/mute",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+
+    # Host can mute Guest Two -> 200
     mute_resp = client.post(
         f"/meetings/{code}/participants/{g2_id}/mute",
-        headers={"X-Room-Token": g1_token},
+        headers={"X-Room-Token": host_token},
     )
     assert mute_resp.status_code == 200
     assert mute_resp.json()["is_muted"] is True
