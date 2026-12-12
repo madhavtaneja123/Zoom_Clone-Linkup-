@@ -10,6 +10,7 @@ interface VideoTileProps {
   isVideoOn: boolean;
   stream: MediaStream | null;
   isLocal?: boolean;
+  onAudioBlocked?: () => void;
 }
 
 export function VideoTile({
@@ -19,9 +20,12 @@ export function VideoTile({
   isVideoOn,
   stream,
   isLocal = false,
+  onAudioBlocked,
 }: VideoTileProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
 
+  // Video element is always muted so browsers never block video autoplay
   useEffect(() => {
     const el = videoRef.current;
     if (!el || !stream) return;
@@ -29,40 +33,41 @@ export function VideoTile({
     el.play().catch(() => {});
   }, [stream, isVideoOn]);
 
+  // Dedicated audio element for remote participants
+  useEffect(() => {
+    if (isLocal) return;
+    const el = audioRef.current;
+    if (!el || !stream) return;
+    el.srcObject = stream;
+    el.play().catch(() => {
+      onAudioBlocked?.();
+    });
+  }, [isLocal, stream, onAudioBlocked]);
+
   const hasVideo = Boolean(
     isVideoOn && stream && stream.getVideoTracks().length > 0
   );
 
   return (
     <div className="relative flex h-52 w-full items-center justify-center overflow-hidden rounded-2xl border border-white/15 bg-black/60">
+      {/* Always mount remote audio when stream exists, independent of camera state */}
+      {!isLocal && stream && <audio ref={audioRef} autoPlay playsInline />}
+
       {hasVideo ? (
         <video
           ref={videoRef}
           autoPlay
           playsInline
-          muted={isLocal}
+          muted
           className="h-full w-full object-cover"
         />
       ) : (
-        <>
-          {/* Keep audio playing even when remote camera is off */}
-          {!isLocal && stream && (
-            <audio
-              autoPlay
-              ref={(el) => {
-                if (el && el.srcObject !== stream) {
-                  el.srcObject = stream;
-                }
-              }}
-            />
-          )}
-          <div className="flex flex-col items-center">
-            <span className="flex h-16 w-16 items-center justify-center rounded-full bg-brand-blue text-lg font-bold text-white shadow-md">
-              {getInitials(name)}
-            </span>
-            <span className="mt-2 text-[11px] text-white/65">Camera off</span>
-          </div>
-        </>
+        <div className="flex flex-col items-center">
+          <span className="flex h-16 w-16 items-center justify-center rounded-full bg-brand-blue text-lg font-bold text-white shadow-md">
+            {getInitials(name)}
+          </span>
+          <span className="mt-2 text-[11px] text-white/65">Camera off</span>
+        </div>
       )}
 
       <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">

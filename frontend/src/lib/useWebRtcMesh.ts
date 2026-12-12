@@ -18,12 +18,14 @@ const MAX_RTC_PEERS = 4;
 
 export function useWebRtcMesh({
   wsRef,
+  wsConnected,
   selfId,
   participants,
   localStream,
   enabled,
 }: {
   wsRef: React.MutableRefObject<WebSocket | null>;
+  wsConnected: boolean;
   selfId: number | null;
   participants: Participant[];
   localStream: MediaStream | null;
@@ -33,8 +35,13 @@ export function useWebRtcMesh({
   const pendingCandidatesRef = useRef<Map<number, RTCIceCandidateInit[]>>(
     new Map()
   );
+  const outboundQueueRef = useRef<
+    Array<{ targetId: number; signal: SignalPayload }>
+  >([]);
   const localStreamRef = useRef<MediaStream | null>(localStream);
-  const [remoteStreams, setRemoteStreams] = useState<Record<number, MediaStream>>({});
+  const [remoteStreams, setRemoteStreams] = useState<
+    Record<number, MediaStream>
+  >({});
 
   useEffect(() => {
     localStreamRef.current = localStream;
@@ -43,11 +50,33 @@ export function useWebRtcMesh({
   const sendSignal = useCallback(
     (targetId: number, signal: SignalPayload) => {
       const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      ws.send(JSON.stringify({ type: "rtc_signal", target_id: targetId, signal }));
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        outboundQueueRef.current.push({ targetId, signal });
+        return;
+      }
+      ws.send(
+        JSON.stringify({ type: "rtc_signal", target_id: targetId, signal })
+      );
     },
     [wsRef]
   );
+
+  // Flush queued outbound signals as soon as WebSocket is OPEN
+  useEffect(() => {
+    if (!wsConnected) return;
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const queued = outboundQueueRef.current.splice(0);
+    for (const item of queued) {
+      ws.send(
+        JSON.stringify({
+          type: "rtc_signal",
+          target_id: item.targetId,
+          signal: item.signal,
+        })
+      );
+    }
+  }, [wsConnected, wsRef]);
 
   const closePeer = useCallback((peerId: number) => {
     const pc = peersRef.current.get(peerId);
@@ -118,9 +147,9 @@ export function useWebRtcMesh({
     [sendSignal, closePeer]
   );
 
-  // Sync peer connections with active non-mock participants (capped at MAX_RTC_PEERS)
+  // Sync peer connections with active non-mock participants once WS is connected
   useEffect(() => {
-    if (!enabled || !selfId) return;
+    if (!enabled || !wsConnected || !selfId) return;
 
     const realPeers = participants
       .filter((p) => p.id !== selfId && !p.is_mock)
@@ -142,11 +171,19 @@ export function useWebRtcMesh({
           .catch(() => {});
       }
     });
-  }, [enabled, selfId, participants, getOrCreatePeer, sendSignal, closePeer]);
+  }, [
+    enabled,
+    wsConnected,
+    selfId,
+    participants,
+    getOrCreatePeer,
+    sendSignal,
+    closePeer,
+  ]);
 
   // Update tracks on existing peer connections and renegotiate when localStream changes
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || !wsConnected) return;
     peersRef.current.forEach((pc, peerId) => {
       const senders = pc.getSenders();
       const tracks = localStream ? localStream.getTracks() : [];
@@ -174,7 +211,7 @@ export function useWebRtcMesh({
           .catch(() => {});
       }
     });
-  }, [enabled, localStream, selfId, sendSignal]);
+  }, [enabled, wsConnected, localStream, selfId, sendSignal]);
 
   const handleSignal = useCallback(
     async (fromId: number, signal: SignalPayload) => {
@@ -192,7 +229,6 @@ export function useWebRtcMesh({
           }
           await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
 
-          // Flush any ICE candidates that arrived before remoteDescription was set
           const queued = pendingCandidatesRef.current.get(fromId);
           if (queued && queued.length > 0) {
             pendingCandidatesRef.current.delete(fromId);

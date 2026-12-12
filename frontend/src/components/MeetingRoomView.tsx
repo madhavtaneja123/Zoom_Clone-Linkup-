@@ -78,6 +78,8 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
 
   const [micOn, setMicOn] = useState(initialMic);
   const [videoOn, setVideoOn] = useState(initialVideo);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [controlError, setControlError] = useState<string | null>(null);
@@ -96,6 +98,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
 
   const { remoteStreams, handleSignal } = useWebRtcMesh({
     wsRef,
+    wsConnected,
     selfId: roomSession?.participantId ?? null,
     participants,
     localStream,
@@ -196,7 +199,12 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
+    ws.onopen = () => {
+      setWsConnected(true);
+    };
+
     ws.onclose = (event) => {
+      setWsConnected(false);
       if (wsRef.current === ws) wsRef.current = null;
       if (event.code === 4003) {
         stopAllTracks();
@@ -280,6 +288,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     };
 
     return () => {
+      setWsConnected(false);
       ws.close();
       if (wsRef.current === ws) wsRef.current = null;
     };
@@ -685,6 +694,23 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
                 Your camera has been blocked by the host.
               </div>
             )}
+            {audioBlocked && (
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-brand-blue/40 bg-brand-blue/15 px-4 py-2.5 text-xs text-sky-100">
+                <span>Browser blocked automatic audio playback.</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    document.querySelectorAll("audio").forEach((el) => {
+                      el.play().catch(() => {});
+                    });
+                    setAudioBlocked(false);
+                  }}
+                  className="rounded-lg bg-brand-blue px-3 py-1 font-semibold text-white hover:bg-brand-blue-hover"
+                >
+                  Enable Audio
+                </button>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               {participants.map((p) => {
@@ -712,6 +738,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
                     }
                     stream={tileStream}
                     isLocal={isSelf}
+                    onAudioBlocked={() => setAudioBlocked(true)}
                   />
                 );
               })}
