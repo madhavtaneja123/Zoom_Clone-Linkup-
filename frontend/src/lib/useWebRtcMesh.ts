@@ -9,23 +9,8 @@ interface SignalPayload {
 }
 
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
-  { urls: "stun:stun.l.google.com:19302" },
-  { urls: "stun:stun1.l.google.com:19302" },
   { urls: "stun:stun.cloudflare.com:3478" },
 ];
-
-function getIceServers(): RTCIceServer[] {
-  const raw = process.env.NEXT_PUBLIC_ICE_SERVERS;
-  if (!raw) return DEFAULT_ICE_SERVERS;
-  try {
-    const parsed = JSON.parse(raw) as RTCIceServer[];
-    return Array.isArray(parsed) && parsed.length > 0
-      ? parsed
-      : DEFAULT_ICE_SERVERS;
-  } catch {
-    return DEFAULT_ICE_SERVERS;
-  }
-}
 
 const MAX_RTC_PEERS = 4;
 
@@ -34,6 +19,7 @@ export function useWebRtcMesh({
   wsConnected,
   selfId,
   participants,
+  connectedIds,
   localStream,
   enabled,
 }: {
@@ -41,6 +27,7 @@ export function useWebRtcMesh({
   wsConnected: boolean;
   selfId: number | null;
   participants: Participant[];
+  connectedIds: number[];
   localStream: MediaStream | null;
   enabled: boolean;
 }) {
@@ -48,10 +35,11 @@ export function useWebRtcMesh({
   const pendingCandidatesRef = useRef<Map<number, RTCIceCandidateInit[]>>(
     new Map()
   );
-  const outboundQueueRef = useRef<
-    Array<{ targetId: number; signal: SignalPayload }>
-  >([]);
+  const signalChainsRef = useRef<Map<number, Promise<void>>>(new Map());
+  const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
   const localStreamRef = useRef<MediaStream | null>(localStream);
+  const selfIdRef = useRef<number | null>(selfId);
+
   const [remoteStreams, setRemoteStreams] = useState<
     Record<number, MediaStream>
   >({});
@@ -61,13 +49,21 @@ export function useWebRtcMesh({
     localStreamRef.current = localStream;
   }, [localStream]);
 
+  useEffect(() => {
+    selfIdRef.current = selfId;
+  }, [selfId]);
+
+  const setIceServers = useCallback((servers: RTCIceServer[]) => {
+    iceServersRef.current =
+      Array.isArray(servers) && servers.length > 0
+        ? servers
+        : DEFAULT_ICE_SERVERS;
+  }, []);
+
   const sendSignal = useCallback(
     (targetId: number, signal: SignalPayload) => {
       const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        outboundQueueRef.current.push({ targetId, signal });
-        return;
-      }
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
       ws.send(
         JSON.stringify({ type: "rtc_signal", target_id: targetId, signal })
       );
@@ -75,22 +71,34 @@ export function useWebRtcMesh({
     [wsRef]
   );
 
-  // Flush queued outbound signals as soon as WebSocket is OPEN
-  useEffect(() => {
-    if (!wsConnected) return;
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const queued = outboundQueueRef.current.splice(0);
-    for (const item of queued) {
-      ws.send(
-        JSON.stringify({
-          type: "rtc_signal",
-          target_id: item.targetId,
-          signal: item.signal,
+  const attachTracks = useCallback(
+    async (pc: RTCPeerConnection, stream: MediaStream | null) => {
+      const transceivers = pc.getTransceivers();
+      await Promise.all(
+        transceivers.map(async (transceiver) => {
+          const kind = transceiver.receiver.track.kind;
+          const track =
+            stream?.getTracks().find((t) => t.kind === kind) ?? null;
+          try {
+            await transceiver.sender.replaceTrack(track);
+          } catch {
+            // Ignore replaceTrack errors on closing peers
+          }
         })
       );
-    }
-  }, [wsConnected, wsRef]);
+    },
+    []
+  );
+
+  const enqueuePeerTask = useCallback(
+    (peerId: number, task: () => Promise<void>) => {
+      const prev = signalChainsRef.current.get(peerId) ?? Promise.resolve();
+      const next = prev.then(task, task).catch(() => {});
+      signalChainsRef.current.set(peerId, next);
+      return next;
+    },
+    []
+  );
 
   const closePeer = useCallback((peerId: number) => {
     const pc = peersRef.current.get(peerId);
@@ -99,7 +107,14 @@ export function useWebRtcMesh({
       peersRef.current.delete(peerId);
     }
     pendingCandidatesRef.current.delete(peerId);
+    signalChainsRef.current.delete(peerId);
     setRemoteStreams((prev) => {
+      if (!(peerId in prev)) return prev;
+      const next = { ...prev };
+      delete next[peerId];
+      return next;
+    });
+    setPeerStates((prev) => {
       if (!(peerId in prev)) return prev;
       const next = { ...prev };
       delete next[peerId];
@@ -107,67 +122,84 @@ export function useWebRtcMesh({
     });
   }, []);
 
-  const getOrCreatePeer = useCallback(
+  const closeAllPeers = useCallback(() => {
+    peersRef.current.forEach((pc) => pc.close());
+    peersRef.current.clear();
+    pendingCandidatesRef.current.clear();
+    signalChainsRef.current.clear();
+    setRemoteStreams({});
+    setPeerStates({});
+  }, []);
+
+  const resetPeer = useCallback(
+    (peerId: number) => {
+      closePeer(peerId);
+    },
+    [closePeer]
+  );
+
+  const createPeer = useCallback(
     (peerId: number): RTCPeerConnection => {
-      const existing = peersRef.current.get(peerId);
-      if (existing) return existing;
-
-      const pc = new RTCPeerConnection({ iceServers: getIceServers() });
-
-      const currentStream = localStreamRef.current;
-      if (currentStream) {
-        currentStream.getTracks().forEach((track) => {
-          pc.addTrack(track, currentStream);
-        });
-      }
+      const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
 
       pc.onicecandidate = (event) => {
+        if (peersRef.current.get(peerId) !== pc) return;
         if (event.candidate) {
           sendSignal(peerId, { candidate: event.candidate.toJSON() });
         }
       };
 
-      pc.ontrack = (event) => {
-        setRemoteStreams((prev) => {
-          const prevStream = prev[peerId];
-          const tracks = new Map<string, MediaStreamTrack>();
-          if (prevStream) {
-            prevStream.getTracks().forEach((t) => tracks.set(t.id, t));
-          }
-          if (event.streams[0]) {
-            event.streams[0].getTracks().forEach((t) => tracks.set(t.id, t));
-          } else if (event.track) {
-            tracks.set(event.track.id, event.track);
-          }
-          return {
-            ...prev,
-            [peerId]: new MediaStream(Array.from(tracks.values())),
-          };
-        });
+      pc.ontrack = () => {
+        if (peersRef.current.get(peerId) !== pc) return;
+        const tracks = pc
+          .getReceivers()
+          .map((r) => r.track)
+          .filter((t): t is MediaStreamTrack => Boolean(t));
+        setRemoteStreams((prev) => ({
+          ...prev,
+          [peerId]: new MediaStream(tracks),
+        }));
       };
 
       pc.onconnectionstatechange = () => {
-        setPeerStates((prev) => ({ ...prev, [peerId]: pc.connectionState }));
+        if (peersRef.current.get(peerId) !== pc) return;
+        const state = pc.connectionState;
+        console.log(`[WebRTC] peer=${peerId} connectionState=${state}`);
+        setPeerStates((prev) => ({ ...prev, [peerId]: state }));
+
         if (
-          pc.connectionState === "failed" ||
-          pc.connectionState === "closed"
+          state === "failed" &&
+          selfIdRef.current !== null &&
+          selfIdRef.current < peerId
         ) {
-          closePeer(peerId);
+          void enqueuePeerTask(peerId, async () => {
+            if (peersRef.current.get(peerId) !== pc) return;
+            if (pc.signalingState !== "stable") return;
+            const offer = await pc.createOffer({ iceRestart: true });
+            if (peersRef.current.get(peerId) !== pc) return;
+            await pc.setLocalDescription(offer);
+            if (peersRef.current.get(peerId) !== pc) return;
+            sendSignal(peerId, { sdp: pc.localDescription ?? offer });
+          });
         }
       };
 
       peersRef.current.set(peerId, pc);
       return pc;
     },
-    [sendSignal, closePeer]
+    [enqueuePeerTask, sendSignal]
   );
 
-  // Sync peer connections with active non-mock participants once WS is connected
+  // Sync peer connections with non-self, non-mock participants in connectedIds (max 4)
   useEffect(() => {
-    if (!enabled || !wsConnected || !selfId) return;
+    if (!enabled || !wsConnected || !selfId) {
+      const t = setTimeout(() => closeAllPeers(), 0);
+      return () => clearTimeout(t);
+    }
 
+    const connectedSet = new Set(connectedIds);
     const realPeers = participants
-      .filter((p) => p.id !== selfId && !p.is_mock)
+      .filter((p) => p.id !== selfId && !p.is_mock && connectedSet.has(p.id))
       .slice(0, MAX_RTC_PEERS);
     const activeIds = new Set(realPeers.map((p) => p.id));
 
@@ -179,11 +211,20 @@ export function useWebRtcMesh({
 
     realPeers.forEach((peer) => {
       if (selfId < peer.id && !peersRef.current.has(peer.id)) {
-        const pc = getOrCreatePeer(peer.id);
-        pc.createOffer()
-          .then((offer) => pc.setLocalDescription(offer).then(() => offer))
-          .then((offer) => sendSignal(peer.id, { sdp: offer }))
-          .catch(() => {});
+        const pc = createPeer(peer.id);
+        pc.addTransceiver("audio", { direction: "sendrecv" });
+        pc.addTransceiver("video", { direction: "sendrecv" });
+
+        void enqueuePeerTask(peer.id, async () => {
+          if (peersRef.current.get(peer.id) !== pc) return;
+          await attachTracks(pc, localStreamRef.current);
+          if (peersRef.current.get(peer.id) !== pc) return;
+          const offer = await pc.createOffer();
+          if (peersRef.current.get(peer.id) !== pc) return;
+          await pc.setLocalDescription(offer);
+          if (peersRef.current.get(peer.id) !== pc) return;
+          sendSignal(peer.id, { sdp: pc.localDescription ?? offer });
+        });
       }
     });
   }, [
@@ -191,95 +232,128 @@ export function useWebRtcMesh({
     wsConnected,
     selfId,
     participants,
-    getOrCreatePeer,
+    connectedIds,
+    createPeer,
+    attachTracks,
+    enqueuePeerTask,
     sendSignal,
     closePeer,
+    closeAllPeers,
   ]);
 
-  // Update tracks on existing peer connections and renegotiate when localStream changes
+  // Replace tracks on existing peers when localStream changes (no addTrack, no renegotiation)
   useEffect(() => {
     if (!enabled || !wsConnected) return;
-    peersRef.current.forEach((pc, peerId) => {
-      const senders = pc.getSenders();
-      const tracks = localStream ? localStream.getTracks() : [];
-      let needsRenegotiation = false;
-
-      tracks.forEach((track) => {
-        const existingSender = senders.find(
-          (s) => s.track?.kind === track.kind
-        );
-        if (existingSender) {
-          existingSender.replaceTrack(track).catch(() => {});
-        } else if (localStream) {
-          pc.addTrack(track, localStream);
-          needsRenegotiation = true;
-        }
-      });
-
-      if (
-        (needsRenegotiation || (selfId && selfId < peerId)) &&
-        pc.signalingState === "stable"
-      ) {
-        pc.createOffer()
-          .then((offer) => pc.setLocalDescription(offer).then(() => offer))
-          .then((offer) => sendSignal(peerId, { sdp: offer }))
-          .catch(() => {});
-      }
+    peersRef.current.forEach((pc) => {
+      void attachTracks(pc, localStream);
     });
-  }, [enabled, wsConnected, localStream, selfId, sendSignal]);
+  }, [enabled, wsConnected, localStream, attachTracks]);
 
   const handleSignal = useCallback(
-    async (fromId: number, signal: SignalPayload) => {
-      if (!enabled || !selfId) return;
-      const pc = getOrCreatePeer(fromId);
+    (fromId: number, signal: SignalPayload) => {
+      if (!enabled || !wsConnected || !selfId) return;
 
-      try {
-        if (signal.sdp) {
-          if (signal.sdp.type === "offer" && pc.signalingState !== "stable") {
-            if (selfId > fromId) {
-              await pc.setLocalDescription({ type: "rollback" });
+      void enqueuePeerTask(fromId, async () => {
+        try {
+          if (signal.sdp) {
+            if (signal.sdp.type === "offer") {
+              if (selfId < fromId) return;
+
+              const pc = peersRef.current.get(fromId) ?? createPeer(fromId);
+              await pc.setRemoteDescription(
+                new RTCSessionDescription(signal.sdp)
+              );
+              if (peersRef.current.get(fromId) !== pc) return;
+
+              pc.getTransceivers().forEach((transceiver) => {
+                transceiver.direction = "sendrecv";
+              });
+              await attachTracks(pc, localStreamRef.current);
+              if (peersRef.current.get(fromId) !== pc) return;
+
+              const queued = pendingCandidatesRef.current.get(fromId);
+              if (queued && queued.length > 0) {
+                pendingCandidatesRef.current.delete(fromId);
+                for (const c of queued) {
+                  if (peersRef.current.get(fromId) !== pc) return;
+                  await pc
+                    .addIceCandidate(new RTCIceCandidate(c))
+                    .catch(() => {});
+                }
+              }
+
+              const answer = await pc.createAnswer();
+              if (peersRef.current.get(fromId) !== pc) return;
+              await pc.setLocalDescription(answer);
+              if (peersRef.current.get(fromId) !== pc) return;
+
+              await attachTracks(pc, localStreamRef.current);
+              if (peersRef.current.get(fromId) !== pc) return;
+
+              sendSignal(fromId, { sdp: pc.localDescription ?? answer });
+            } else if (signal.sdp.type === "answer") {
+              const pc = peersRef.current.get(fromId);
+              if (!pc || pc.signalingState !== "have-local-offer") return;
+
+              await pc.setRemoteDescription(
+                new RTCSessionDescription(signal.sdp)
+              );
+              if (peersRef.current.get(fromId) !== pc) return;
+
+              const queued = pendingCandidatesRef.current.get(fromId);
+              if (queued && queued.length > 0) {
+                pendingCandidatesRef.current.delete(fromId);
+                for (const c of queued) {
+                  if (peersRef.current.get(fromId) !== pc) return;
+                  await pc
+                    .addIceCandidate(new RTCIceCandidate(c))
+                    .catch(() => {});
+                }
+              }
+            }
+          } else if (signal.candidate) {
+            const pc = peersRef.current.get(fromId);
+            if (!pc || !pc.remoteDescription) {
+              const list = pendingCandidatesRef.current.get(fromId) ?? [];
+              list.push(signal.candidate);
+              pendingCandidatesRef.current.set(fromId, list);
             } else {
-              return;
+              await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
             }
           }
-          await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
-
-          const queued = pendingCandidatesRef.current.get(fromId);
-          if (queued && queued.length > 0) {
-            pendingCandidatesRef.current.delete(fromId);
-            for (const c of queued) {
-              await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
-            }
-          }
-
-          if (signal.sdp.type === "offer") {
-            const answer = await pc.createAnswer();
-            await pc.setLocalDescription(answer);
-            sendSignal(fromId, { sdp: answer });
-          }
-        } else if (signal.candidate) {
-          if (!pc.remoteDescription) {
-            const list = pendingCandidatesRef.current.get(fromId) ?? [];
-            list.push(signal.candidate);
-            pendingCandidatesRef.current.set(fromId, list);
-          } else {
-            await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
-          }
+        } catch {
+          // Ignore transient WebRTC negotiation races
         }
-      } catch {
-        // Ignore transient WebRTC negotiation races
-      }
+      });
     },
-    [enabled, selfId, getOrCreatePeer, sendSignal]
+    [
+      enabled,
+      wsConnected,
+      selfId,
+      enqueuePeerTask,
+      createPeer,
+      attachTracks,
+      sendSignal,
+    ]
   );
 
   useEffect(() => {
     const peers = peersRef.current;
+    const pending = pendingCandidatesRef.current;
+    const chains = signalChainsRef.current;
     return () => {
       peers.forEach((pc) => pc.close());
       peers.clear();
+      pending.clear();
+      chains.clear();
     };
   }, []);
 
-  return { remoteStreams, peerStates, handleSignal };
+  return {
+    remoteStreams,
+    peerStates,
+    handleSignal,
+    resetPeer,
+    setIceServers,
+  };
 }

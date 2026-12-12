@@ -26,29 +26,40 @@ export function VideoTile({
 }: VideoTileProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
+  const onAudioBlockedRef = useRef(onAudioBlocked);
+
+  useEffect(() => {
+    onAudioBlockedRef.current = onAudioBlocked;
+  }, [onAudioBlocked]);
+
+  const hasVideo = Boolean(
+    isVideoOn && stream && stream.getVideoTracks().length > 0
+  );
 
   // Video element is always muted so browsers never block video autoplay
   useEffect(() => {
     const el = videoRef.current;
     if (!el || !stream) return;
-    el.srcObject = stream;
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
     el.play().catch(() => {});
-  }, [stream, isVideoOn]);
+  }, [stream, hasVideo]);
 
   // Dedicated audio element for remote participants
   useEffect(() => {
     if (isLocal) return;
     const el = audioRef.current;
     if (!el || !stream) return;
-    el.srcObject = stream;
-    el.play().catch(() => {
-      onAudioBlocked?.();
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+    el.play().catch((err: unknown) => {
+      if (err instanceof DOMException && err.name === "NotAllowedError") {
+        onAudioBlockedRef.current?.();
+      }
     });
-  }, [isLocal, stream, onAudioBlocked]);
-
-  const hasVideo = Boolean(
-    isVideoOn && stream && stream.getVideoTracks().length > 0
-  );
+  }, [isLocal, stream]);
 
   return (
     <div className="relative flex h-52 w-full items-center justify-center overflow-hidden rounded-2xl border border-white/15 bg-black/60">

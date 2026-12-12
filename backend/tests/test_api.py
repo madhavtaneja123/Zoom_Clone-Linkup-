@@ -318,10 +318,16 @@ def test_guest_join_validation_tokens_no_duplicate_and_ws(client: TestClient) ->
     assert rejoin.status_code == 200
     assert rejoin.json()["participant"]["id"] == guest_id
 
-    # 8. WebSocket streams live participants
+    # 8. WebSocket sends ice_servers hello, peer_reset, and live participants_update
     with client.websocket_connect(f"/ws/meetings/{code}?token={guest_token}") as ws:
+        hello = ws.receive_json()
+        assert hello["type"] == "ice_servers"
+        assert isinstance(hello["ice_servers"], list)
+        reset_msg = ws.receive_json()
+        assert reset_msg == {"type": "peer_reset", "participant_id": guest_id}
         msg = ws.receive_json()
         assert msg["type"] == "participants_update"
+        assert guest_id in msg["connected_ids"]
         names = [p["display_name"] for p in msg["participants"]]
         assert "Guest Priya" in names
 
@@ -829,6 +835,8 @@ def test_chat_controls_enforcement_persistence_and_ws(client: TestClient) -> Non
 
     # 3. Host disables chat for everyone -> Guest A blocked (403), Host still allowed (201)
     with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws:
+        _ = ws.receive_json()  # ice_servers hello
+        _ = ws.receive_json()  # peer_reset
         _ = ws.receive_json()  # initial participants_update
 
         toggle_off = client.post(
@@ -897,6 +905,8 @@ def test_chat_controls_enforcement_persistence_and_ws(client: TestClient) -> Non
 
     # 5. Settings & messages survive refresh/reconnect
     with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_reconnected:
+        _ = ws_reconnected.receive_json()  # ice_servers hello
+        _ = ws_reconnected.receive_json()  # peer_reset
         rejoined = ws_reconnected.receive_json()
         assert rejoined["type"] == "participants_update"
         g1_after = next(p for p in rejoined["participants"] if p["id"] == g1_id)

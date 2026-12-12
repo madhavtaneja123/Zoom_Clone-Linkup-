@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from backend.database import Base, SessionLocal, engine, get_db
 from backend.deps import get_current_user
+from backend.ice import get_ice_servers
 from backend.models import ChatMessage, Meeting, Participant, User
 from backend.schemas import (
     ChatMessageCreate,
@@ -294,6 +295,7 @@ async def _broadcast_participants(db: Session, meeting_code: str) -> None:
             "type": "participants_update",
             "participants": serialized,
             "acting_host_id": acting.id if acting else None,
+            "connected_ids": manager.connected_ids(meeting_code),
         },
     )
 
@@ -523,6 +525,7 @@ async def join_meeting_as_guest(
 @app.post("/meetings/{meeting_code}/host-token", response_model=RoomSessionOut)
 async def issue_host_token(
     meeting_code: str,
+    x_room_token: str | None = Header(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> RoomSessionOut:
@@ -1228,8 +1231,22 @@ async def meeting_websocket(
         if participant.left_at is not None:
             participant.left_at = None
             db.commit()
+    finally:
+        db.close()
 
-        await manager.connect(normalized, websocket, participant_id)
+    ice_servers = await get_ice_servers()
+    await manager.connect(
+        normalized,
+        websocket,
+        participant_id,
+        hello={"type": "ice_servers", "ice_servers": ice_servers},
+    )
+    await manager.broadcast(
+        normalized,
+        {"type": "peer_reset", "participant_id": participant_id},
+    )
+    db = SessionLocal()
+    try:
         await _broadcast_participants(db, normalized)
     finally:
         db.close()
@@ -1252,6 +1269,8 @@ async def meeting_websocket(
                     },
                 )
     except WebSocketDisconnect:
+        pass
+    finally:
         manager.disconnect(normalized, websocket)
         if not manager.has_active_connection(normalized, participant_id):
             db = SessionLocal()

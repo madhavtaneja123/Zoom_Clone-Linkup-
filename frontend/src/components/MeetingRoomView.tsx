@@ -79,6 +79,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
   const [micOn, setMicOn] = useState(initialMic);
   const [videoOn, setVideoOn] = useState(initialVideo);
   const [wsConnected, setWsConnected] = useState(false);
+  const [connectedIds, setConnectedIds] = useState<number[]>([]);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
@@ -96,11 +97,18 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     setLocalStream(null);
   }, []);
 
-  const { remoteStreams, peerStates, handleSignal } = useWebRtcMesh({
+  const {
+    remoteStreams,
+    peerStates,
+    handleSignal,
+    resetPeer,
+    setIceServers,
+  } = useWebRtcMesh({
     wsRef,
     wsConnected,
     selfId: roomSession?.participantId ?? null,
     participants,
+    connectedIds,
     localStream,
     enabled: Boolean(meeting && roomSession && !endedNotice && !removedNotice),
   });
@@ -109,6 +117,16 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
   useEffect(() => {
     handleSignalRef.current = handleSignal;
   }, [handleSignal]);
+
+  const resetPeerRef = useRef(resetPeer);
+  useEffect(() => {
+    resetPeerRef.current = resetPeer;
+  }, [resetPeer]);
+
+  const setIceServersRef = useRef(setIceServers);
+  useEffect(() => {
+    setIceServersRef.current = setIceServers;
+  }, [setIceServers]);
 
   // Load meeting details, verify or issue room token, and avoid duplicates on refresh
   useEffect(() => {
@@ -191,11 +209,25 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     };
   }, [code, router]);
 
+  const meetingCode = meeting?.meeting_code ?? null;
+  const participantId = roomSession?.participantId ?? null;
+  const roomToken = roomSession?.token ?? null;
+  const roomRole = roomSession?.role ?? null;
+  const roomDisplayName = roomSession?.displayName ?? "";
+
   // WebSocket connection for live participants, chat, camera permissions, and WebRTC signals
   useEffect(() => {
-    if (!meeting || !roomSession || endedNotice || removedNotice) return;
+    if (
+      !meetingCode ||
+      !participantId ||
+      !roomToken ||
+      endedNotice ||
+      removedNotice
+    ) {
+      return;
+    }
 
-    const wsUrl = getMeetingWsUrl(meeting.meeting_code, roomSession.token);
+    const wsUrl = getMeetingWsUrl(meetingCode, roomToken);
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
@@ -204,11 +236,14 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     };
 
     ws.onclose = (event) => {
-      setWsConnected(false);
-      if (wsRef.current === ws) wsRef.current = null;
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+        setWsConnected(false);
+        setConnectedIds([]);
+      }
       if (event.code === 4003) {
         stopAllTracks();
-        markRoomSessionRemoved(meeting.meeting_code);
+        markRoomSessionRemoved(meetingCode);
         setRemovedNotice(true);
       }
     };
@@ -218,37 +253,48 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
         const msg = JSON.parse(event.data) as {
           type: string;
           participants?: Participant[];
+          connected_ids?: number[];
           acting_host_id?: number | null;
           participant_id?: number;
           message?: ChatMessage;
           chat_enabled?: boolean;
+          ice_servers?: RTCIceServer[];
           from_id?: number;
           signal?: { sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit };
         };
 
-        if (msg.type === "participants_update" && msg.participants) {
+        if (msg.type === "ice_servers" && Array.isArray(msg.ice_servers)) {
+          setIceServersRef.current(msg.ice_servers);
+        } else if (
+          msg.type === "peer_reset" &&
+          typeof msg.participant_id === "number"
+        ) {
+          resetPeerRef.current(msg.participant_id);
+        } else if (msg.type === "participants_update" && msg.participants) {
           setParticipants(msg.participants);
+          if (Array.isArray(msg.connected_ids)) {
+            setConnectedIds(msg.connected_ids);
+          }
           if (msg.acting_host_id !== undefined) {
             setActingHostId(msg.acting_host_id);
           }
 
-          const self = msg.participants.find(
-            (p) => p.id === roomSession.participantId
-          );
+          const self = msg.participants.find((p) => p.id === participantId);
           if (self) {
             setMicOn(!self.is_muted);
             if (self.is_video_on === false || self.can_video === false) {
               setVideoOn(false);
             }
-            if (self.role !== roomSession.role) {
-              refreshRoomToken(meeting.meeting_code, roomSession.token)
+            if (self.role !== roomRole) {
+              refreshRoomToken(meetingCode, roomToken)
                 .then((res) => {
                   const updated: StoredRoomSession = {
-                    ...roomSession,
+                    participantId,
+                    displayName: roomDisplayName,
                     token: res.token,
                     role: res.role,
                   };
-                  saveRoomSession(meeting.meeting_code, updated);
+                  saveRoomSession(meetingCode, updated);
                   setRoomSession(updated);
                 })
                 .catch(() => {});
@@ -272,14 +318,14 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
           handleSignalRef.current(msg.from_id, msg.signal);
         } else if (
           msg.type === "participant_removed" &&
-          msg.participant_id === roomSession.participantId
+          msg.participant_id === participantId
         ) {
           stopAllTracks();
-          markRoomSessionRemoved(meeting.meeting_code);
+          markRoomSessionRemoved(meetingCode);
           setRemovedNotice(true);
         } else if (msg.type === "meeting_ended") {
           stopAllTracks();
-          clearRoomSession(meeting.meeting_code);
+          clearRoomSession(meetingCode);
           setEndedNotice(true);
         }
       } catch {
@@ -289,10 +335,20 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
 
     return () => {
       setWsConnected(false);
+      setConnectedIds([]);
       ws.close();
       if (wsRef.current === ws) wsRef.current = null;
     };
-  }, [meeting, roomSession, endedNotice, removedNotice, stopAllTracks]);
+  }, [
+    meetingCode,
+    participantId,
+    roomToken,
+    roomRole,
+    roomDisplayName,
+    endedNotice,
+    removedNotice,
+    stopAllTracks,
+  ]);
 
   // Sync mute state on existing audio track without tearing down video
   useEffect(() => {

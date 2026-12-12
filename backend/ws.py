@@ -10,11 +10,21 @@ class ConnectionManager:
         self.rooms: dict[str, dict[WebSocket, int]] = {}
 
     async def connect(
-        self, meeting_code: str, websocket: WebSocket, participant_id: int
+        self,
+        meeting_code: str,
+        websocket: WebSocket,
+        participant_id: int,
+        hello: dict[str, Any] | None = None,
     ) -> None:
         await websocket.accept()
+        if hello is not None:
+            await websocket.send_json(hello)
         room = self.rooms.setdefault(meeting_code, {})
         room[websocket] = participant_id
+
+    def connected_ids(self, meeting_code: str) -> list[int]:
+        room = self.rooms.get(meeting_code, {})
+        return sorted(set(room.values()))
 
     def disconnect(self, meeting_code: str, websocket: WebSocket) -> int | None:
         room = self.rooms.get(meeting_code)
