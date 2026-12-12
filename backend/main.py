@@ -1,0 +1,863 @@
+import re
+import secrets
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+
+from fastapi import (
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Query,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session, joinedload
+
+from backend.database import Base, SessionLocal, engine, get_db
+from backend.deps import get_current_user
+from backend.models import Meeting, Participant, User
+from backend.schemas import (
+    InstantMeetingCreate,
+    JoinMeetingRequest,
+    MeetingDetailOut,
+    MeetingOut,
+    ParticipantOut,
+    RoomSessionOut,
+    ScheduledMeetingCreate,
+    UserOut,
+)
+from backend.seed import seed_mock_data
+from backend.tokens import create_room_token, verify_room_token
+from backend.ws import manager
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Initialize database tables and seed idempotent mock data on startup."""
+    Base.metadata.create_all(bind=engine)
+    with engine.begin() as conn:
+        cols = [
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info(participants)")).fetchall()
+        ]
+        if "is_removed" not in cols:
+            conn.execute(
+                text(
+                    "ALTER TABLE participants ADD COLUMN is_removed BOOLEAN NOT NULL DEFAULT 0"
+                )
+            )
+    db = SessionLocal()
+    try:
+        seed_mock_data(db)
+    finally:
+        db.close()
+    yield
+
+
+app = FastAPI(
+    title="LINKUP API",
+    description="Backend API for LINKUP video conferencing platform",
+    version="0.4.0",
+    lifespan=lifespan,
+)
+
+# Allow Next.js local dev server to call the FastAPI backend
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _normalize_and_validate_code(raw_code: str) -> str:
+    """Strip spaces/hyphens and verify an 11-digit numeric meeting code."""
+    normalized = re.sub(r"[\s-]+", "", raw_code)
+    if not re.fullmatch(r"\d{11}", normalized):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid Meeting ID. Please enter an 11-digit numeric code.",
+        )
+    return normalized
+
+
+def _generate_unique_meeting_code(db: Session) -> str:
+    """Generate a unique 11-digit numeric meeting code."""
+    for _ in range(10):
+        code = str(secrets.randbelow(90_000_000_000) + 10_000_000_000)
+        exists = db.scalar(select(Meeting.id).where(Meeting.meeting_code == code))
+        if exists is None:
+            return code
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Failed to generate a unique meeting code.",
+    )
+
+
+def _active_participants(meeting: Meeting) -> list[Participant]:
+    return [
+        p
+        for p in meeting.participants
+        if p.left_at is None and not p.is_removed
+    ]
+
+
+def _acting_host_participant(meeting: Meeting) -> Participant | None:
+    """Return the main host if active, otherwise the active co-host if present."""
+    active = _active_participants(meeting)
+    main_host = next(
+        (p for p in active if p.user_id == meeting.host_id and p.role == "host"),
+        None,
+    )
+    if main_host is not None:
+        return main_host
+    return next((p for p in active if p.role == "cohost"), None)
+
+
+def _authorize_host_action(
+    db: Session,
+    meeting: Meeting,
+    x_room_token: str | None,
+    current_user: User | None = None,
+) -> Participant | None:
+    """Verify host or acting-cohost authority via signed token role (or demo host)."""
+    acting_host = _acting_host_participant(meeting)
+    if x_room_token:
+        try:
+            claims = verify_room_token(x_room_token)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
+            ) from exc
+
+        if claims.get("meeting_code") != meeting.meeting_code:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Token does not match this meeting.",
+            )
+
+        actor = db.get(Participant, claims.get("participant_id"))
+        if actor is None or actor.is_removed or actor.left_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Participant is no longer active in this meeting.",
+            )
+
+        token_role = claims.get("role")
+        if token_role == "host" and actor.role == "host":
+            return actor
+        if (
+            token_role == "cohost"
+            and actor.role == "cohost"
+            and acting_host is not None
+            and acting_host.id == actor.id
+        ):
+            return actor
+
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Host permission required for this action.",
+        )
+
+    if current_user is not None and meeting.host_id == current_user.id:
+        return acting_host
+
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Host permission required for this action.",
+    )
+
+
+def _to_meeting_out(meeting: Meeting) -> MeetingOut:
+    """Convert an ORM Meeting with loaded host & participants into MeetingOut."""
+    active = _active_participants(meeting)
+    return MeetingOut(
+        id=meeting.id,
+        meeting_code=meeting.meeting_code,
+        host_id=meeting.host_id,
+        title=meeting.title,
+        description=meeting.description,
+        type=meeting.type,
+        status=meeting.status,
+        scheduled_start=meeting.scheduled_start,
+        duration_minutes=meeting.duration_minutes,
+        started_at=meeting.started_at,
+        ended_at=meeting.ended_at,
+        created_at=meeting.created_at,
+        host=UserOut.model_validate(meeting.host),
+        participant_count=len(active),
+    )
+
+
+def _to_meeting_detail_out(
+    meeting: Meeting, host_token: str | None = None
+) -> MeetingDetailOut:
+    base = _to_meeting_out(meeting)
+    active = _active_participants(meeting)
+    return MeetingDetailOut(
+        **base.model_dump(),
+        participants=[ParticipantOut.model_validate(p) for p in active],
+        host_token=host_token,
+    )
+
+
+def _load_meeting_or_404(db: Session, meeting_code: str) -> Meeting:
+    normalized = _normalize_and_validate_code(meeting_code)
+    stmt = (
+        select(Meeting)
+        .options(joinedload(Meeting.host), joinedload(Meeting.participants))
+        .where(Meeting.meeting_code == normalized)
+    )
+    meeting = db.scalars(stmt).unique().first()
+    if meeting is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Meeting '{meeting_code}' not found.",
+        )
+    return meeting
+
+
+async def _broadcast_participants(db: Session, meeting_code: str) -> None:
+    """Query active participants and broadcast them to all WS clients in room."""
+    stmt = (
+        select(Meeting)
+        .options(joinedload(Meeting.participants))
+        .where(Meeting.meeting_code == meeting_code)
+    )
+    meeting = db.scalars(stmt).unique().first()
+    if meeting is None:
+        return
+    active = _active_participants(meeting)
+    acting = _acting_host_participant(meeting)
+    serialized = [
+        ParticipantOut.model_validate(p).model_dump(mode="json") for p in active
+    ]
+    await manager.broadcast(
+        meeting_code,
+        {
+            "type": "participants_update",
+            "participants": serialized,
+            "acting_host_id": acting.id if acting else None,
+        },
+    )
+
+
+@app.get("/health")
+def health_check() -> dict[str, str]:
+    """Return service health status for readiness checks."""
+    return {"status": "ok", "service": "linkup-backend"}
+
+
+@app.get("/me", response_model=UserOut)
+def read_current_user(current_user: User = Depends(get_current_user)) -> UserOut:
+    """Return the currently active demo user."""
+    return UserOut.model_validate(current_user)
+
+
+@app.get("/meetings/live", response_model=list[MeetingOut])
+def list_live_meetings(db: Session = Depends(get_db)) -> list[MeetingOut]:
+    """Return all currently live meetings ordered by most recently started."""
+    stmt = (
+        select(Meeting)
+        .options(joinedload(Meeting.host), joinedload(Meeting.participants))
+        .where(Meeting.status == "live")
+        .order_by(Meeting.started_at.desc())
+    )
+    meetings = db.scalars(stmt).unique().all()
+    return [_to_meeting_out(m) for m in meetings]
+
+
+@app.get("/meetings/upcoming", response_model=list[MeetingOut])
+def list_upcoming_meetings(db: Session = Depends(get_db)) -> list[MeetingOut]:
+    """Return scheduled upcoming meetings ordered by scheduled start time."""
+    stmt = (
+        select(Meeting)
+        .options(joinedload(Meeting.host), joinedload(Meeting.participants))
+        .where(Meeting.status == "scheduled")
+        .order_by(Meeting.scheduled_start.asc())
+    )
+    meetings = db.scalars(stmt).unique().all()
+    return [_to_meeting_out(m) for m in meetings]
+
+
+@app.get("/meetings/recent", response_model=list[MeetingOut])
+def list_recent_meetings(db: Session = Depends(get_db)) -> list[MeetingOut]:
+    """Return ended meetings ordered by most recently ended."""
+    stmt = (
+        select(Meeting)
+        .options(joinedload(Meeting.host), joinedload(Meeting.participants))
+        .where(Meeting.status == "ended")
+        .order_by(Meeting.ended_at.desc())
+    )
+    meetings = db.scalars(stmt).unique().all()
+    return [_to_meeting_out(m) for m in meetings]
+
+
+@app.post(
+    "/meetings/instant",
+    response_model=MeetingDetailOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_instant_meeting(
+    payload: InstantMeetingCreate | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> MeetingDetailOut:
+    """Create a live instant meeting with the current user as host."""
+    now = datetime.now(timezone.utc)
+    title = (
+        payload.title.strip()
+        if payload and payload.title and payload.title.strip()
+        else f"{current_user.name}'s Instant Meeting"
+    )
+    duration = payload.duration_minutes if payload else 60
+    description = (
+        payload.description.strip()
+        if payload and payload.description and payload.description.strip()
+        else None
+    )
+    mic_on = payload.mic_on if payload else True
+
+    meeting = Meeting(
+        meeting_code=_generate_unique_meeting_code(db),
+        host_id=current_user.id,
+        title=title,
+        description=description,
+        type="instant",
+        status="live",
+        scheduled_start=None,
+        duration_minutes=duration,
+        started_at=now,
+        ended_at=None,
+    )
+    db.add(meeting)
+    db.flush()
+
+    host_participant = Participant(
+        meeting_id=meeting.id,
+        user_id=current_user.id,
+        display_name=current_user.name,
+        role="host",
+        is_muted=not mic_on,
+        is_mock=False,
+        joined_at=now,
+    )
+    db.add(host_participant)
+    db.commit()
+
+    created = _load_meeting_or_404(db, meeting.meeting_code)
+    host_token = create_room_token(
+        meeting_code=created.meeting_code,
+        participant_id=host_participant.id,
+        display_name=host_participant.display_name,
+        role="host",
+    )
+    return _to_meeting_detail_out(created, host_token=host_token)
+
+
+@app.post(
+    "/meetings/schedule",
+    response_model=MeetingOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_scheduled_meeting(
+    payload: ScheduledMeetingCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> MeetingOut:
+    """Schedule a future meeting stored in UTC."""
+    meeting = Meeting(
+        meeting_code=_generate_unique_meeting_code(db),
+        host_id=current_user.id,
+        title=payload.title,
+        description=payload.description.strip() if payload.description else None,
+        type="scheduled",
+        status="scheduled",
+        scheduled_start=payload.scheduled_start,
+        duration_minutes=payload.duration_minutes,
+        started_at=None,
+        ended_at=None,
+    )
+    db.add(meeting)
+    db.commit()
+
+    created = _load_meeting_or_404(db, meeting.meeting_code)
+    return _to_meeting_out(created)
+
+
+@app.post("/meetings/{meeting_code}/join", response_model=RoomSessionOut)
+async def join_meeting_as_guest(
+    meeting_code: str,
+    payload: JoinMeetingRequest,
+    x_room_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> RoomSessionOut:
+    """Join a meeting as a guest with a display name and receive a signed token."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+    if meeting.status == "ended":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This meeting has already ended.",
+        )
+
+    participant: Participant | None = None
+    if x_room_token:
+        try:
+            claims = verify_room_token(x_room_token)
+            if claims.get("meeting_code") == meeting.meeting_code:
+                existing = db.get(Participant, claims.get("participant_id"))
+                if existing and existing.meeting_id == meeting.id:
+                    if existing.is_removed:
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail="You were removed from this meeting and cannot reconnect with this token.",
+                        )
+                    existing.display_name = payload.display_name
+                    existing.is_muted = not payload.mic_on
+                    existing.left_at = None
+                    participant = existing
+        except HTTPException:
+            raise
+        except ValueError:
+            participant = None
+
+    if participant is None:
+        participant = Participant(
+            meeting_id=meeting.id,
+            user_id=None,
+            display_name=payload.display_name,
+            role="participant",
+            is_muted=not payload.mic_on,
+            is_mock=False,
+            joined_at=datetime.now(timezone.utc),
+        )
+        db.add(participant)
+
+    db.commit()
+    db.refresh(participant)
+
+    token = create_room_token(
+        meeting_code=meeting.meeting_code,
+        participant_id=participant.id,
+        display_name=participant.display_name,
+        role=participant.role,
+    )
+    await _broadcast_participants(db, meeting.meeting_code)
+
+    refreshed = _load_meeting_or_404(db, meeting.meeting_code)
+    return RoomSessionOut(
+        meeting=_to_meeting_detail_out(refreshed),
+        participant=ParticipantOut.model_validate(participant),
+        token=token,
+    )
+
+
+@app.post("/meetings/{meeting_code}/host-token", response_model=RoomSessionOut)
+async def issue_host_token(
+    meeting_code: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> RoomSessionOut:
+    """Issue or reuse a signed host token for the meeting's host."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+    if meeting.host_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the meeting host can obtain a host token.",
+        )
+    if meeting.status == "ended":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This meeting has already ended.",
+        )
+
+    now = datetime.now(timezone.utc)
+    if meeting.status == "scheduled":
+        meeting.status = "live"
+        meeting.started_at = now
+
+    host_participant = next(
+        (
+            p
+            for p in meeting.participants
+            if p.user_id == current_user.id and p.role == "host"
+        ),
+        None,
+    )
+    if host_participant is None:
+        host_participant = Participant(
+            meeting_id=meeting.id,
+            user_id=current_user.id,
+            display_name=current_user.name,
+            role="host",
+            is_muted=False,
+            is_mock=False,
+            joined_at=now,
+        )
+        db.add(host_participant)
+    else:
+        host_participant.left_at = None
+
+    db.commit()
+    db.refresh(host_participant)
+
+    token = create_room_token(
+        meeting_code=meeting.meeting_code,
+        participant_id=host_participant.id,
+        display_name=host_participant.display_name,
+        role="host",
+    )
+    await _broadcast_participants(db, meeting.meeting_code)
+
+    refreshed = _load_meeting_or_404(db, meeting.meeting_code)
+    return RoomSessionOut(
+        meeting=_to_meeting_detail_out(refreshed),
+        participant=ParticipantOut.model_validate(host_participant),
+        token=token,
+    )
+
+
+@app.post("/meetings/{meeting_code}/leave")
+async def leave_meeting(
+    meeting_code: str,
+    x_room_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Mark a participant as left using their signed room token and broadcast."""
+    normalized = _normalize_and_validate_code(meeting_code)
+    if not x_room_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing room token.",
+        )
+    try:
+        claims = verify_room_token(x_room_token)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
+        ) from exc
+
+    if claims.get("meeting_code") != normalized:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Token does not match this meeting.",
+        )
+
+    participant = db.get(Participant, claims.get("participant_id"))
+    if participant and participant.left_at is None:
+        participant.left_at = datetime.now(timezone.utc)
+        db.commit()
+        await _broadcast_participants(db, normalized)
+
+    return {"status": "left"}
+
+
+@app.post("/meetings/{meeting_code}/refresh-token")
+def refresh_room_token(
+    meeting_code: str,
+    x_room_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Re-issue a signed token reflecting the participant's latest DB role."""
+    normalized = _normalize_and_validate_code(meeting_code)
+    if not x_room_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing room token."
+        )
+    try:
+        claims = verify_room_token(x_room_token)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
+        ) from exc
+
+    if claims.get("meeting_code") != normalized:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Token does not match this meeting.",
+        )
+
+    participant = db.get(Participant, claims.get("participant_id"))
+    if participant is None or participant.is_removed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were removed from this meeting.",
+        )
+
+    new_token = create_room_token(
+        meeting_code=normalized,
+        participant_id=participant.id,
+        display_name=participant.display_name,
+        role=participant.role,
+    )
+    return {"token": new_token, "role": participant.role}
+
+
+@app.post("/meetings/{meeting_code}/participants/{participant_id}/mute", response_model=ParticipantOut)
+async def toggle_participant_mute(
+    meeting_code: str,
+    participant_id: int,
+    x_room_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> ParticipantOut:
+    """Allow any active participant in the room to toggle mute on a participant."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+    if meeting.status == "ended":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot modify participants in an ended meeting.",
+        )
+
+    if x_room_token:
+        try:
+            claims = verify_room_token(x_room_token)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
+            ) from exc
+        if claims.get("meeting_code") != meeting.meeting_code:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Token does not match this meeting.",
+            )
+        actor = db.get(Participant, claims.get("participant_id"))
+        if actor is None or actor.is_removed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You were removed from this meeting.",
+            )
+
+    target = db.get(Participant, participant_id)
+    if (
+        target is None
+        or target.meeting_id != meeting.id
+        or target.is_removed
+        or target.left_at is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active participant not found in this meeting.",
+        )
+
+    target.is_muted = not target.is_muted
+    db.commit()
+    db.refresh(target)
+    await _broadcast_participants(db, meeting.meeting_code)
+    return ParticipantOut.model_validate(target)
+
+
+@app.post("/meetings/{meeting_code}/mute-all")
+async def mute_all_participants(
+    meeting_code: str,
+    x_room_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, int]:
+    """Host-only (or acting co-host): mute all other active participants."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+    actor = _authorize_host_action(db, meeting, x_room_token, current_user)
+    actor_id = actor.id if actor else None
+
+    muted_count = 0
+    for p in _active_participants(meeting):
+        if p.id != actor_id and p.role != "host":
+            p.is_muted = True
+            muted_count += 1
+
+    db.commit()
+    await _broadcast_participants(db, meeting.meeting_code)
+    return {"muted_count": muted_count}
+
+
+@app.post("/meetings/{meeting_code}/participants/{participant_id}/remove")
+async def remove_participant(
+    meeting_code: str,
+    participant_id: int,
+    x_room_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, str]:
+    """Host-only (or acting co-host): remove a participant and block token reuse."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+    _authorize_host_action(db, meeting, x_room_token, current_user)
+
+    target = db.get(Participant, participant_id)
+    if target is None or target.meeting_id != meeting.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Participant not found in this meeting.",
+        )
+    if target.role == "host" and target.user_id == meeting.host_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot remove the meeting host.",
+        )
+
+    target.is_removed = True
+    target.left_at = datetime.now(timezone.utc)
+    db.commit()
+
+    await manager.broadcast(
+        meeting.meeting_code,
+        {"type": "participant_removed", "participant_id": target.id},
+    )
+    await manager.close_participant(meeting.meeting_code, target.id)
+    await _broadcast_participants(db, meeting.meeting_code)
+    return {"status": "removed"}
+
+
+@app.post("/meetings/{meeting_code}/participants/{participant_id}/cohost", response_model=ParticipantOut)
+async def assign_cohost(
+    meeting_code: str,
+    participant_id: int,
+    x_room_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ParticipantOut:
+    """Main host only: assign one active participant as co-host."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+
+    if x_room_token:
+        try:
+            claims = verify_room_token(x_room_token)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
+            ) from exc
+        if (
+            claims.get("meeting_code") != meeting.meeting_code
+            or claims.get("role") != "host"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the main host can assign a co-host.",
+            )
+    elif meeting.host_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the main host can assign a co-host.",
+        )
+
+    target = db.get(Participant, participant_id)
+    if (
+        target is None
+        or target.meeting_id != meeting.id
+        or target.is_removed
+        or target.left_at is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active participant not found in this meeting.",
+        )
+    if target.role == "host":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Main host already has full host permissions.",
+        )
+
+    # Ensure only one co-host at a time
+    for p in meeting.participants:
+        if p.role == "cohost" and p.id != target.id:
+            p.role = "participant"
+
+    target.role = "cohost"
+    db.commit()
+    db.refresh(target)
+    await _broadcast_participants(db, meeting.meeting_code)
+    return ParticipantOut.model_validate(target)
+
+
+@app.post("/meetings/{meeting_code}/end", response_model=MeetingOut)
+async def end_meeting_for_all(
+    meeting_code: str,
+    x_room_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> MeetingOut:
+    """Allow host (or acting co-host when host is absent) to end a live meeting."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+    _authorize_host_action(db, meeting, x_room_token, current_user)
+
+    if meeting.status != "live":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only a live meeting can be ended.",
+        )
+
+    now = datetime.now(timezone.utc)
+    meeting.status = "ended"
+    meeting.ended_at = now
+    for participant in meeting.participants:
+        if participant.left_at is None:
+            participant.left_at = now
+    db.commit()
+
+    await manager.broadcast(meeting.meeting_code, {"type": "meeting_ended"})
+    refreshed = _load_meeting_or_404(db, meeting.meeting_code)
+    return _to_meeting_out(refreshed)
+
+
+@app.get("/meetings/{meeting_code}", response_model=MeetingDetailOut)
+def get_meeting_details(
+    meeting_code: str, db: Session = Depends(get_db)
+) -> MeetingDetailOut:
+    """Return full meeting details by 11-digit meeting_code (spaces/hyphens allowed)."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+    return _to_meeting_detail_out(meeting)
+
+
+@app.websocket("/ws/meetings/{meeting_code}")
+async def meeting_websocket(
+    websocket: WebSocket,
+    meeting_code: str,
+    token: str = Query(...),
+) -> None:
+    """Stream live participant join/leave updates for a meeting room."""
+    try:
+        normalized = _normalize_and_validate_code(meeting_code)
+        claims = verify_room_token(token)
+    except (HTTPException, ValueError):
+        await websocket.close(code=4001)
+        return
+
+    if claims.get("meeting_code") != normalized:
+        await websocket.close(code=4003)
+        return
+
+    participant_id = int(claims["participant_id"])
+
+    db = SessionLocal()
+    try:
+        participant = db.get(Participant, participant_id)
+        if participant is None or participant.is_removed:
+            await websocket.close(code=4003)
+            return
+        if participant.left_at is not None:
+            participant.left_at = None
+            db.commit()
+
+        await manager.connect(normalized, websocket, participant_id)
+        await _broadcast_participants(db, normalized)
+    finally:
+        db.close()
+
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        manager.disconnect(normalized, websocket)
+        if not manager.has_active_connection(normalized, participant_id):
+            db = SessionLocal()
+            try:
+                participant = db.get(Participant, participant_id)
+                if participant and participant.left_at is None:
+                    participant.left_at = datetime.now(timezone.utc)
+                    db.commit()
+                await _broadcast_participants(db, normalized)
+            finally:
+                db.close()
