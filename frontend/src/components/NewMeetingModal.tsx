@@ -31,6 +31,7 @@ export function NewMeetingModal({ open, onClose }: NewMeetingModalProps) {
         title: title.trim() || undefined,
         description: purpose.trim() || undefined,
         mic_on: micOn,
+        video_on: videoOn,
       });
       if (created.host_token && created.participants[0]) {
         saveRoomSession(created.meeting_code, {

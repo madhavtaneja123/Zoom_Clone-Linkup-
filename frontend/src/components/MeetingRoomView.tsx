@@ -6,12 +6,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ChatPanel } from "@/components/ChatPanel";
 import { CheckIcon, CopyIcon, UsersIcon } from "@/components/Icons";
 import { ServerWakeupBanner } from "@/components/ServerWakeupBanner";
+import { VideoTile } from "@/components/VideoTile";
 import {
   assignCohost,
   endMeetingForAll,
   getCurrentUser,
   getMeetingDetails,
   getMeetingWsUrl,
+  hostTurnCameraOff,
   issueHostToken,
   leaveMeeting,
   muteAllParticipants,
@@ -21,6 +23,8 @@ import {
   toggleMeetingChat,
   toggleParticipantChat,
   toggleParticipantMute,
+  toggleParticipantVideo,
+  toggleParticipantVideoPermission,
   type ChatMessage,
   type MeetingDetail,
   type Participant,
@@ -35,6 +39,7 @@ import {
   saveRoomSession,
   type StoredRoomSession,
 } from "@/lib/format";
+import { useWebRtcMesh } from "@/lib/useWebRtcMesh";
 
 interface MeetingRoomViewProps {
   code: string;
@@ -73,11 +78,12 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
 
   const [micOn, setMicOn] = useState(initialMic);
   const [videoOn, setVideoOn] = useState(initialVideo);
+  const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [controlError, setControlError] = useState<string | null>(null);
   const [ending, setEnding] = useState(false);
 
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const wsRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
   const stopAllTracks = useCallback(() => {
@@ -85,10 +91,21 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
+    setLocalStream(null);
   }, []);
+
+  const { remoteStreams, handleSignal } = useWebRtcMesh({
+    wsRef,
+    selfId: roomSession?.participantId ?? null,
+    participants,
+    localStream,
+    enabled: Boolean(meeting && roomSession && !endedNotice && !removedNotice),
+  });
+
+  const handleSignalRef = useRef(handleSignal);
+  useEffect(() => {
+    handleSignalRef.current = handleSignal;
+  }, [handleSignal]);
 
   // Load meeting details, verify or issue room token, and avoid duplicates on refresh
   useEffect(() => {
@@ -171,14 +188,16 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     };
   }, [code, router]);
 
-  // WebSocket connection for live participant join/leave, cohost promotion, and removal
+  // WebSocket connection for live participants, chat, camera permissions, and WebRTC signals
   useEffect(() => {
     if (!meeting || !roomSession || endedNotice || removedNotice) return;
 
     const wsUrl = getMeetingWsUrl(meeting.meeting_code, roomSession.token);
     const ws = new WebSocket(wsUrl);
+    wsRef.current = ws;
 
     ws.onclose = (event) => {
+      if (wsRef.current === ws) wsRef.current = null;
       if (event.code === 4003) {
         stopAllTracks();
         markRoomSessionRemoved(meeting.meeting_code);
@@ -195,7 +214,10 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
           participant_id?: number;
           message?: ChatMessage;
           chat_enabled?: boolean;
+          from_id?: number;
+          signal?: { sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit };
         };
+
         if (msg.type === "participants_update" && msg.participants) {
           setParticipants(msg.participants);
           if (msg.acting_host_id !== undefined) {
@@ -207,6 +229,9 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
           );
           if (self) {
             setMicOn(!self.is_muted);
+            if (self.is_video_on === false || self.can_video === false) {
+              setVideoOn(false);
+            }
             if (self.role !== roomSession.role) {
               refreshRoomToken(meeting.meeting_code, roomSession.token)
                 .then((res) => {
@@ -232,6 +257,12 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
         ) {
           setChatEnabled(msg.chat_enabled);
         } else if (
+          msg.type === "rtc_signal" &&
+          typeof msg.from_id === "number" &&
+          msg.signal
+        ) {
+          handleSignalRef.current(msg.from_id, msg.signal);
+        } else if (
           msg.type === "participant_removed" &&
           msg.participant_id === roomSession.participantId
         ) {
@@ -250,6 +281,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
 
     return () => {
       ws.close();
+      if (wsRef.current === ws) wsRef.current = null;
     };
   }, [meeting, roomSession, endedNotice, removedNotice, stopAllTracks]);
 
@@ -257,8 +289,8 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
   useEffect(() => {
     if (!meeting || endedNotice || removedNotice) return;
     if (!micOn && !videoOn) {
-      stopAllTracks();
-      return;
+      const t = setTimeout(() => stopAllTracks(), 0);
+      return () => clearTimeout(t);
     }
 
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
@@ -278,9 +310,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
         }
         stopAllTracks();
         streamRef.current = stream;
-        if (videoRef.current && videoOn) {
-          videoRef.current.srcObject = stream;
-        }
+        setLocalStream(stream);
         setMediaError(null);
       })
       .catch(() => {
@@ -354,6 +384,55 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     } catch (err) {
       setControlError(
         err instanceof Error ? err.message : "Unable to toggle mute."
+      );
+    }
+  };
+
+  const handleToggleSelfVideo = async () => {
+    if (!meeting || !roomSession) return;
+    setControlError(null);
+    try {
+      const updated = await toggleParticipantVideo(
+        meeting.meeting_code,
+        roomSession.participantId,
+        roomSession.token
+      );
+      setVideoOn(updated.is_video_on ?? false);
+    } catch (err) {
+      setControlError(
+        err instanceof Error ? err.message : "Unable to toggle camera."
+      );
+    }
+  };
+
+  const handleTurnCamOff = async (targetId: number) => {
+    if (!meeting || !roomSession) return;
+    setControlError(null);
+    try {
+      await hostTurnCameraOff(
+        meeting.meeting_code,
+        targetId,
+        roomSession.token
+      );
+    } catch (err) {
+      setControlError(
+        err instanceof Error ? err.message : "Unable to turn camera off."
+      );
+    }
+  };
+
+  const handleToggleCamPermission = async (targetId: number) => {
+    if (!meeting || !roomSession) return;
+    setControlError(null);
+    try {
+      await toggleParticipantVideoPermission(
+        meeting.meeting_code,
+        targetId,
+        roomSession.token
+      );
+    } catch (err) {
+      setControlError(
+        err instanceof Error ? err.message : "Unable to update camera permission."
       );
     }
   };
@@ -527,11 +606,11 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     roomSession !== null &&
     (roomSession.participantId === actingHostId || isMainHost);
   const canEndForAll = hasHostControl && meeting.status === "live";
-  const selfName = roomSession?.displayName ?? meeting.host.name;
   const selfParticipant = participants.find(
     (p) => p.id === roomSession?.participantId
   );
   const selfCanChat = selfParticipant?.can_chat ?? true;
+  const selfCanVideo = hasHostControl || (selfParticipant?.can_video ?? true);
 
   return (
     <div className="flex min-h-screen flex-col justify-between bg-surface-meeting text-white">
@@ -585,88 +664,92 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
         </div>
       </header>
 
-      {/* Main Room Grid: Stage + Live Participants & Host Controls */}
-      <main className="mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 gap-6 px-4 py-6 lg:grid-cols-12">
-        {/* Left/Center Stage */}
-        <div className="flex flex-col justify-center lg:col-span-7">
-          {mediaError && (
-            <div
-              role="status"
-              className="mb-4 rounded-xl border border-amber-400/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200"
-            >
-              {mediaError}
-            </div>
-          )}
-
-          <div className="rounded-2xl border border-white/10 bg-white/5 p-6">
-            <div className="flex flex-col items-center text-center">
-              {videoOn && !mediaError ? (
-                <div className="relative h-60 w-full max-w-lg overflow-hidden rounded-2xl border border-white/15 bg-black">
-                  <video
-                    ref={videoRef}
-                    autoPlay
-                    playsInline
-                    muted
-                    className="h-full w-full object-cover"
-                  />
-                  <span className="absolute bottom-2.5 left-2.5 rounded-md bg-black/60 px-2.5 py-1 text-[11px] font-medium text-white">
-                    {selfName} ({hasHostControl ? "Host" : "Guest"}) ·{" "}
-                    {micOn ? "Mic On" : "Muted"}
-                  </span>
-                </div>
-              ) : (
-                <div className="flex h-24 w-24 items-center justify-center rounded-full bg-brand-blue text-2xl font-bold text-white shadow-lg">
-                  {getInitials(selfName)}
-                </div>
-              )}
-
-              <h2 className="mt-4 text-xl font-bold">{meeting.title}</h2>
-              {meeting.description && (
-                <p className="mt-1 text-sm text-white/80">
-                  Purpose: {meeting.description}
-                </p>
-              )}
-              <p className="mt-1 text-xs text-white/70">
-                Hosted by{" "}
-                <span className="font-semibold text-white">
-                  {meeting.host.name}
-                </span>
-              </p>
-            </div>
-
-            <div className="mt-6 border-t border-white/10 pt-4">
-              <label
-                htmlFor="room-invite-link"
-                className="block text-xs font-semibold uppercase tracking-wider text-white/60"
+      {/* Main Room Grid: Video Grid + Participants/Chat Sidebar */}
+      <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-6 px-4 py-6 lg:grid-cols-12">
+        {/* Left/Center Video Grid & Invite Bar */}
+        <div className="flex flex-col justify-between gap-4 lg:col-span-7">
+          <div className="space-y-4">
+            {mediaError && (
+              <div
+                role="status"
+                className="rounded-xl border border-amber-400/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200"
               >
-                Invite Link
-              </label>
-              <div className="mt-2 flex flex-col gap-2 sm:flex-row">
-                <input
-                  id="room-invite-link"
-                  type="text"
-                  readOnly
-                  value={inviteLink}
-                  className="min-w-0 flex-1 rounded-xl border border-white/15 bg-black/30 px-3.5 py-2 font-mono text-xs text-white/90 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={handleCopyInvite}
-                  className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-brand-blue px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-brand-blue-hover"
-                >
-                  {copied ? (
-                    <>
-                      <CheckIcon className="h-4 w-4" />
-                      Copied
-                    </>
-                  ) : (
-                    <>
-                      <CopyIcon className="h-4 w-4" />
-                      Copy Invite Link
-                    </>
-                  )}
-                </button>
+                {mediaError}
               </div>
+            )}
+            {!selfCanVideo && (
+              <div
+                role="status"
+                className="rounded-xl border border-red-400/30 bg-red-950/40 px-4 py-2.5 text-xs text-red-200"
+              >
+                Your camera has been blocked by the host.
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              {participants.map((p) => {
+                const isSelf = roomSession?.participantId === p.id;
+                const roleLabel =
+                  p.role === "host"
+                    ? "Host"
+                    : p.role === "cohost"
+                      ? "Co-Host"
+                      : undefined;
+                const tileStream = isSelf
+                  ? localStream
+                  : remoteStreams[p.id] ?? null;
+
+                return (
+                  <VideoTile
+                    key={p.id}
+                    name={isSelf ? `${p.display_name} (You)` : p.display_name}
+                    roleLabel={roleLabel}
+                    isMuted={p.is_muted}
+                    isVideoOn={
+                      isSelf
+                        ? Boolean(videoOn && !mediaError && selfCanVideo)
+                        : p.is_video_on ?? true
+                    }
+                    stream={tileStream}
+                    isLocal={isSelf}
+                  />
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
+            <label
+              htmlFor="room-invite-link"
+              className="block text-xs font-semibold uppercase tracking-wider text-white/60"
+            >
+              Invite Link
+            </label>
+            <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+              <input
+                id="room-invite-link"
+                type="text"
+                readOnly
+                value={inviteLink}
+                className="min-w-0 flex-1 rounded-xl border border-white/15 bg-black/30 px-3.5 py-2 font-mono text-xs text-white/90 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleCopyInvite}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-brand-blue px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-brand-blue-hover"
+              >
+                {copied ? (
+                  <>
+                    <CheckIcon className="h-4 w-4" />
+                    Copied
+                  </>
+                ) : (
+                  <>
+                    <CopyIcon className="h-4 w-4" />
+                    Copy Invite Link
+                  </>
+                )}
+              </button>
             </div>
           </div>
         </div>
@@ -739,6 +822,8 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
                 const isParticipantCohost = p.role === "cohost";
                 const isActingHost = p.id === actingHostId && isParticipantCohost;
                 const pCanChat = p.can_chat ?? true;
+                const pCanVideo = p.can_video ?? true;
+                const pVideoOn = p.is_video_on ?? true;
 
                 return (
                   <li
@@ -771,9 +856,15 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
                                 Chat Off
                               </span>
                             )}
+                            {!pCanVideo && (
+                              <span className="rounded bg-red-500/20 px-1.5 py-0.5 text-[10px] font-medium text-red-200">
+                                Cam Blocked
+                              </span>
+                            )}
                           </div>
                           <p className="text-[10px] text-white/55">
-                            {p.is_muted ? "Muted" : "Unmuted"}
+                            {p.is_muted ? "Muted" : "Unmuted"} ·{" "}
+                            {pVideoOn ? "Cam On" : "Cam Off"}
                           </p>
                         </div>
                       </div>
@@ -794,11 +885,27 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
 
                     {/* Host-only actions per participant */}
                     {hasHostControl && !isParticipantHost && !isSelf && (
-                      <div className="flex flex-wrap items-center justify-end gap-2 border-t border-white/10 pt-2">
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-white/10 pt-2">
+                        {pVideoOn && (
+                          <button
+                            type="button"
+                            onClick={() => handleTurnCamOff(p.id)}
+                            className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-white/85 hover:bg-white/15"
+                          >
+                            Turn Cam Off
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleToggleCamPermission(p.id)}
+                          className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-red-200 hover:bg-white/15"
+                        >
+                          {pCanVideo ? "Block Cam" : "Allow Cam"}
+                        </button>
                         <button
                           type="button"
                           onClick={() => handleToggleParticipantChat(p.id)}
-                          className="rounded-lg border border-white/15 bg-white/8 px-2.5 py-1 text-[10px] font-semibold text-amber-200 hover:bg-white/15"
+                          className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-amber-200 hover:bg-white/15"
                         >
                           {pCanChat ? "Disable chat" : "Enable chat"}
                         </button>
@@ -806,7 +913,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
                           <button
                             type="button"
                             onClick={() => handleAssignCohost(p.id)}
-                            className="rounded-lg border border-white/15 bg-white/8 px-2.5 py-1 text-[10px] font-semibold text-sky-200 hover:bg-white/15"
+                            className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-sky-200 hover:bg-white/15"
                           >
                             Make Co-Host
                           </button>
@@ -814,7 +921,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
                         <button
                           type="button"
                           onClick={() => handleRemoveParticipant(p.id)}
-                          className="rounded-lg bg-red-600/80 px-2.5 py-1 text-[10px] font-semibold text-white hover:bg-red-600"
+                          className="rounded-lg bg-red-600/80 px-2 py-1 text-[10px] font-semibold text-white hover:bg-red-600"
                         >
                           Remove
                         </button>
@@ -847,14 +954,19 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
 
           <button
             type="button"
-            onClick={() => setVideoOn((v) => !v)}
-            className={`rounded-full px-4 py-2 text-xs font-semibold transition-colors ${
+            disabled={!selfCanVideo}
+            onClick={handleToggleSelfVideo}
+            className={`rounded-full px-4 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
               videoOn
                 ? "bg-white/15 text-white hover:bg-white/25"
                 : "bg-red-500/25 text-red-200 hover:bg-red-500/35"
             }`}
           >
-            {videoOn ? "Stop Video" : "Start Video"}
+            {selfCanVideo
+              ? videoOn
+                ? "Stop Video"
+                : "Start Video"
+              : "Camera Blocked"}
           </button>
 
           {canEndForAll ? (

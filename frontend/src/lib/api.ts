@@ -13,6 +13,8 @@ export interface Participant {
   display_name: string;
   role: "host" | "cohost" | "participant" | string;
   is_muted: boolean;
+  is_video_on?: boolean;
+  can_video?: boolean;
   is_mock: boolean;
   is_removed?: boolean;
   can_chat?: boolean;
@@ -64,6 +66,7 @@ export interface InstantMeetingPayload {
   title?: string;
   description?: string;
   mic_on?: boolean;
+  video_on?: boolean;
 }
 
 export interface ScheduleMeetingPayload {
@@ -155,12 +158,17 @@ export function joinMeetingAsGuest(
   code: string,
   displayName: string,
   micOn: boolean,
+  videoOn: boolean,
   existingToken?: string
 ): Promise<RoomSession> {
   return fetchJson<RoomSession>(`/meetings/${encodeURIComponent(code)}/join`, {
     method: "POST",
     headers: existingToken ? { "X-Room-Token": existingToken } : undefined,
-    body: JSON.stringify({ display_name: displayName, mic_on: micOn }),
+    body: JSON.stringify({
+      display_name: displayName,
+      mic_on: micOn,
+      video_on: videoOn,
+    }),
   });
 }
 
@@ -284,6 +292,48 @@ export function toggleParticipantChat(
 ): Promise<Participant> {
   return fetchJson<Participant>(
     `/meetings/${encodeURIComponent(code)}/participants/${participantId}/chat`,
+    {
+      method: "POST",
+      headers: { "X-Room-Token": token },
+    }
+  );
+}
+
+export function toggleParticipantVideo(
+  code: string,
+  participantId: number,
+  token: string
+): Promise<Participant> {
+  return fetchJson<Participant>(
+    `/meetings/${encodeURIComponent(code)}/participants/${participantId}/video`,
+    {
+      method: "POST",
+      headers: { "X-Room-Token": token },
+    }
+  );
+}
+
+export function hostTurnCameraOff(
+  code: string,
+  participantId: number,
+  token: string
+): Promise<Participant> {
+  return fetchJson<Participant>(
+    `/meetings/${encodeURIComponent(code)}/participants/${participantId}/video-off`,
+    {
+      method: "POST",
+      headers: { "X-Room-Token": token },
+    }
+  );
+}
+
+export function toggleParticipantVideoPermission(
+  code: string,
+  participantId: number,
+  token: string
+): Promise<Participant> {
+  return fetchJson<Participant>(
+    `/meetings/${encodeURIComponent(code)}/participants/${participantId}/video-permission`,
     {
       method: "POST",
       headers: { "X-Room-Token": token },
