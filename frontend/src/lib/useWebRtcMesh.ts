@@ -8,11 +8,24 @@ interface SignalPayload {
   candidate?: RTCIceCandidateInit;
 }
 
-const ICE_SERVERS: RTCIceServer[] = [
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
   { urls: "stun:stun.cloudflare.com:3478" },
 ];
+
+function getIceServers(): RTCIceServer[] {
+  const raw = process.env.NEXT_PUBLIC_ICE_SERVERS;
+  if (!raw) return DEFAULT_ICE_SERVERS;
+  try {
+    const parsed = JSON.parse(raw) as RTCIceServer[];
+    return Array.isArray(parsed) && parsed.length > 0
+      ? parsed
+      : DEFAULT_ICE_SERVERS;
+  } catch {
+    return DEFAULT_ICE_SERVERS;
+  }
+}
 
 const MAX_RTC_PEERS = 4;
 
@@ -42,6 +55,7 @@ export function useWebRtcMesh({
   const [remoteStreams, setRemoteStreams] = useState<
     Record<number, MediaStream>
   >({});
+  const [peerStates, setPeerStates] = useState<Record<number, string>>({});
 
   useEffect(() => {
     localStreamRef.current = localStream;
@@ -98,7 +112,7 @@ export function useWebRtcMesh({
       const existing = peersRef.current.get(peerId);
       if (existing) return existing;
 
-      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      const pc = new RTCPeerConnection({ iceServers: getIceServers() });
 
       const currentStream = localStreamRef.current;
       if (currentStream) {
@@ -133,6 +147,7 @@ export function useWebRtcMesh({
       };
 
       pc.onconnectionstatechange = () => {
+        setPeerStates((prev) => ({ ...prev, [peerId]: pc.connectionState }));
         if (
           pc.connectionState === "failed" ||
           pc.connectionState === "closed"
@@ -266,5 +281,5 @@ export function useWebRtcMesh({
     };
   }, []);
 
-  return { remoteStreams, handleSignal };
+  return { remoteStreams, peerStates, handleSignal };
 }

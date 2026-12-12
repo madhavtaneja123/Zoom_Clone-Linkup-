@@ -10,6 +10,7 @@ interface VideoTileProps {
   isVideoOn: boolean;
   stream: MediaStream | null;
   isLocal?: boolean;
+  connectionState?: string;
   onAudioBlocked?: () => void;
 }
 
@@ -20,6 +21,7 @@ export function VideoTile({
   isVideoOn,
   stream,
   isLocal = false,
+  connectionState,
   onAudioBlocked,
 }: VideoTileProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -66,7 +68,11 @@ export function VideoTile({
           <span className="flex h-16 w-16 items-center justify-center rounded-full bg-brand-blue text-lg font-bold text-white shadow-md">
             {getInitials(name)}
           </span>
-          <span className="mt-2 text-[11px] text-white/65">Camera off</span>
+          <span className="mt-2 text-[11px] text-white/65">
+            {!isLocal && connectionState && connectionState !== "connected"
+              ? `Connecting (${connectionState})...`
+              : "Camera off"}
+          </span>
         </div>
       )}
 

@@ -96,7 +96,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     setLocalStream(null);
   }, []);
 
-  const { remoteStreams, handleSignal } = useWebRtcMesh({
+  const { remoteStreams, peerStates, handleSignal } = useWebRtcMesh({
     wsRef,
     wsConnected,
     selfId: roomSession?.participantId ?? null,
@@ -294,12 +294,37 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     };
   }, [meeting, roomSession, endedNotice, removedNotice, stopAllTracks]);
 
+  // Sync mute state on existing audio track without tearing down video
+  useEffect(() => {
+    const stream = streamRef.current;
+    if (!stream) return;
+    stream.getAudioTracks().forEach((track) => {
+      track.enabled = micOn;
+    });
+  }, [micOn]);
+
   // Request camera/mic via WebRTC getUserMedia (works on laptop, phone, and tablet)
   useEffect(() => {
     if (!meeting || endedNotice || removedNotice) return;
     if (!micOn && !videoOn) {
       const t = setTimeout(() => stopAllTracks(), 0);
       return () => clearTimeout(t);
+    }
+
+    // If we already have the needed tracks, just toggle enabled instead of reacquiring
+    const existing = streamRef.current;
+    if (existing) {
+      const hasVideo = existing.getVideoTracks().length > 0;
+      const hasAudio = existing.getAudioTracks().length > 0;
+      if ((!videoOn || hasVideo) && (!micOn || hasAudio)) {
+        existing.getVideoTracks().forEach((t) => {
+          t.enabled = videoOn;
+        });
+        existing.getAudioTracks().forEach((t) => {
+          t.enabled = micOn;
+        });
+        return;
+      }
     }
 
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
@@ -738,6 +763,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
                     }
                     stream={tileStream}
                     isLocal={isSelf}
+                    connectionState={isSelf ? undefined : peerStates[p.id]}
                     onAudioBlocked={() => setAudioBlocked(true)}
                   />
                 );
