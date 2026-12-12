@@ -8,6 +8,44 @@ class ConnectionManager:
 
     def __init__(self) -> None:
         self.rooms: dict[str, dict[WebSocket, int]] = {}
+        self.share_states: dict[str, dict[str, Any]] = {}
+
+    def get_share_state(self, meeting_code: str) -> dict[str, Any]:
+        state = self.share_states.get(meeting_code)
+        if not state:
+            return {
+                "type": "share_state",
+                "sharer_id": None,
+                "allowed_sharer_ids": [],
+                "pending_request_ids": [],
+            }
+        return {
+            "type": "share_state",
+            "sharer_id": state["sharer_id"],
+            "allowed_sharer_ids": sorted(state["allowed_ids"]),
+            "pending_request_ids": sorted(state["pending_ids"]),
+        }
+
+    def clear_participant_share(
+        self, meeting_code: str, participant_id: int
+    ) -> bool:
+        state = self.share_states.get(meeting_code)
+        if not state:
+            return False
+        changed = False
+        if participant_id in state["allowed_ids"]:
+            state["allowed_ids"].discard(participant_id)
+            changed = True
+        if participant_id in state["pending_ids"]:
+            state["pending_ids"].discard(participant_id)
+            changed = True
+        if state["sharer_id"] == participant_id:
+            state["sharer_id"] = None
+            changed = True
+        return changed
+
+    def clear_room_share(self, meeting_code: str) -> None:
+        self.share_states.pop(meeting_code, None)
 
     async def connect(
         self,

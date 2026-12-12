@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+﻿from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -188,6 +188,89 @@ def test_host_camera_controls_and_block(client: TestClient) -> None:
         headers={"X-Room-Token": g1_token},
     )
     assert blocked_attempt.status_code == 403
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_screen_share_permissions_and_override(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Share Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+    host_id = inst["participants"][0]["id"]
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Guest One"}).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+
+    with client.websocket_connect(f"/ws/meetings/{code}?token={host_token}") as ws_host:
+        _ = ws_host.receive_json()  # ice_servers
+        _ = ws_host.receive_json()  # peer_reset
+        _ = ws_host.receive_json()  # participants_update
+        init_share = ws_host.receive_json()
+        assert init_share["type"] == "share_state"
+        assert init_share["sharer_id"] is None
+
+        with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
+            _ = ws_guest.receive_json()  # ice_servers
+            _ = ws_guest.receive_json()  # peer_reset
+            _ = ws_guest.receive_json()  # participants_update
+            _ = ws_guest.receive_json()  # share_state
+
+            # Drain host notifications for guest connect
+            _ = ws_host.receive_json()  # peer_reset
+            _ = ws_host.receive_json()  # participants_update
+
+            # 1. Guest cannot share without approval or approve themselves
+            ws_guest.send_json({"type": "share_start"})
+            err1 = ws_guest.receive_json()
+            assert err1["type"] == "share_error"
+
+            ws_guest.send_json({"type": "share_approve", "target_id": g1_id})
+            err2 = ws_guest.receive_json()
+            assert err2["type"] == "share_error"
+
+            # 2. Guest requests -> Host approves -> Guest starts sharing
+            ws_guest.send_json({"type": "share_request"})
+            req_state = ws_guest.receive_json()
+            assert req_state["type"] == "share_state"
+            assert g1_id in req_state["pending_request_ids"]
+            assert ws_host.receive_json()["pending_request_ids"] == [g1_id]
+
+            ws_host.send_json({"type": "share_approve", "target_id": g1_id})
+            app_state_h = ws_host.receive_json()
+            app_state_g = ws_guest.receive_json()
+            assert g1_id in app_state_h["allowed_sharer_ids"]
+            assert g1_id in app_state_g["allowed_sharer_ids"]
+
+            ws_guest.send_json({"type": "share_start"})
+            start_h = ws_host.receive_json()
+            start_g = ws_guest.receive_json()
+            assert start_h["sharer_id"] == g1_id
+            assert start_g["sharer_id"] == g1_id
+
+            # 3. Host starting share overrides current sharer
+            ws_host.send_json({"type": "share_start"})
+            override_h = ws_host.receive_json()
+            override_g = ws_guest.receive_json()
+            assert override_h["sharer_id"] == host_id
+            assert override_g["sharer_id"] == host_id
+
+            # 4. Host stops and revokes guest permission
+            ws_host.send_json({"type": "share_stop"})
+            assert ws_host.receive_json()["sharer_id"] is None
+            assert ws_guest.receive_json()["sharer_id"] is None
+
+            ws_host.send_json({"type": "share_revoke", "target_id": g1_id})
+            rev_h = ws_host.receive_json()
+            rev_g = ws_guest.receive_json()
+            assert rev_h["allowed_sharer_ids"] == []
+            assert rev_g["allowed_sharer_ids"] == []
 
     db = SessionLocal()
     try:
@@ -419,6 +502,89 @@ def test_host_camera_controls_and_block(client: TestClient) -> None:
         db.close()
 
 
+def test_screen_share_permissions_and_override(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Share Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+    host_id = inst["participants"][0]["id"]
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Guest One"}).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+
+    with client.websocket_connect(f"/ws/meetings/{code}?token={host_token}") as ws_host:
+        _ = ws_host.receive_json()  # ice_servers
+        _ = ws_host.receive_json()  # peer_reset
+        _ = ws_host.receive_json()  # participants_update
+        init_share = ws_host.receive_json()
+        assert init_share["type"] == "share_state"
+        assert init_share["sharer_id"] is None
+
+        with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
+            _ = ws_guest.receive_json()  # ice_servers
+            _ = ws_guest.receive_json()  # peer_reset
+            _ = ws_guest.receive_json()  # participants_update
+            _ = ws_guest.receive_json()  # share_state
+
+            # Drain host notifications for guest connect
+            _ = ws_host.receive_json()  # peer_reset
+            _ = ws_host.receive_json()  # participants_update
+
+            # 1. Guest cannot share without approval or approve themselves
+            ws_guest.send_json({"type": "share_start"})
+            err1 = ws_guest.receive_json()
+            assert err1["type"] == "share_error"
+
+            ws_guest.send_json({"type": "share_approve", "target_id": g1_id})
+            err2 = ws_guest.receive_json()
+            assert err2["type"] == "share_error"
+
+            # 2. Guest requests -> Host approves -> Guest starts sharing
+            ws_guest.send_json({"type": "share_request"})
+            req_state = ws_guest.receive_json()
+            assert req_state["type"] == "share_state"
+            assert g1_id in req_state["pending_request_ids"]
+            assert ws_host.receive_json()["pending_request_ids"] == [g1_id]
+
+            ws_host.send_json({"type": "share_approve", "target_id": g1_id})
+            app_state_h = ws_host.receive_json()
+            app_state_g = ws_guest.receive_json()
+            assert g1_id in app_state_h["allowed_sharer_ids"]
+            assert g1_id in app_state_g["allowed_sharer_ids"]
+
+            ws_guest.send_json({"type": "share_start"})
+            start_h = ws_host.receive_json()
+            start_g = ws_guest.receive_json()
+            assert start_h["sharer_id"] == g1_id
+            assert start_g["sharer_id"] == g1_id
+
+            # 3. Host starting share overrides current sharer
+            ws_host.send_json({"type": "share_start"})
+            override_h = ws_host.receive_json()
+            override_g = ws_guest.receive_json()
+            assert override_h["sharer_id"] == host_id
+            assert override_g["sharer_id"] == host_id
+
+            # 4. Host stops and revokes guest permission
+            ws_host.send_json({"type": "share_stop"})
+            assert ws_host.receive_json()["sharer_id"] is None
+            assert ws_guest.receive_json()["sharer_id"] is None
+
+            ws_host.send_json({"type": "share_revoke", "target_id": g1_id})
+            rev_h = ws_host.receive_json()
+            rev_g = ws_guest.receive_json()
+            assert rev_h["allowed_sharer_ids"] == []
+            assert rev_g["allowed_sharer_ids"] == []
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
 def test_websocket_rejects_disallowed_origin(client: TestClient) -> None:
     from starlette.websockets import WebSocketDisconnect
 
@@ -501,6 +667,89 @@ def test_host_camera_controls_and_block(client: TestClient) -> None:
         headers={"X-Room-Token": g1_token},
     )
     assert blocked_attempt.status_code == 403
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_screen_share_permissions_and_override(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Share Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+    host_id = inst["participants"][0]["id"]
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Guest One"}).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+
+    with client.websocket_connect(f"/ws/meetings/{code}?token={host_token}") as ws_host:
+        _ = ws_host.receive_json()  # ice_servers
+        _ = ws_host.receive_json()  # peer_reset
+        _ = ws_host.receive_json()  # participants_update
+        init_share = ws_host.receive_json()
+        assert init_share["type"] == "share_state"
+        assert init_share["sharer_id"] is None
+
+        with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
+            _ = ws_guest.receive_json()  # ice_servers
+            _ = ws_guest.receive_json()  # peer_reset
+            _ = ws_guest.receive_json()  # participants_update
+            _ = ws_guest.receive_json()  # share_state
+
+            # Drain host notifications for guest connect
+            _ = ws_host.receive_json()  # peer_reset
+            _ = ws_host.receive_json()  # participants_update
+
+            # 1. Guest cannot share without approval or approve themselves
+            ws_guest.send_json({"type": "share_start"})
+            err1 = ws_guest.receive_json()
+            assert err1["type"] == "share_error"
+
+            ws_guest.send_json({"type": "share_approve", "target_id": g1_id})
+            err2 = ws_guest.receive_json()
+            assert err2["type"] == "share_error"
+
+            # 2. Guest requests -> Host approves -> Guest starts sharing
+            ws_guest.send_json({"type": "share_request"})
+            req_state = ws_guest.receive_json()
+            assert req_state["type"] == "share_state"
+            assert g1_id in req_state["pending_request_ids"]
+            assert ws_host.receive_json()["pending_request_ids"] == [g1_id]
+
+            ws_host.send_json({"type": "share_approve", "target_id": g1_id})
+            app_state_h = ws_host.receive_json()
+            app_state_g = ws_guest.receive_json()
+            assert g1_id in app_state_h["allowed_sharer_ids"]
+            assert g1_id in app_state_g["allowed_sharer_ids"]
+
+            ws_guest.send_json({"type": "share_start"})
+            start_h = ws_host.receive_json()
+            start_g = ws_guest.receive_json()
+            assert start_h["sharer_id"] == g1_id
+            assert start_g["sharer_id"] == g1_id
+
+            # 3. Host starting share overrides current sharer
+            ws_host.send_json({"type": "share_start"})
+            override_h = ws_host.receive_json()
+            override_g = ws_guest.receive_json()
+            assert override_h["sharer_id"] == host_id
+            assert override_g["sharer_id"] == host_id
+
+            # 4. Host stops and revokes guest permission
+            ws_host.send_json({"type": "share_stop"})
+            assert ws_host.receive_json()["sharer_id"] is None
+            assert ws_guest.receive_json()["sharer_id"] is None
+
+            ws_host.send_json({"type": "share_revoke", "target_id": g1_id})
+            rev_h = ws_host.receive_json()
+            rev_g = ws_guest.receive_json()
+            assert rev_h["allowed_sharer_ids"] == []
+            assert rev_g["allowed_sharer_ids"] == []
 
     db = SessionLocal()
     try:
@@ -706,6 +955,89 @@ def test_host_camera_controls_and_block(client: TestClient) -> None:
         db.close()
 
 
+def test_screen_share_permissions_and_override(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Share Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+    host_id = inst["participants"][0]["id"]
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Guest One"}).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+
+    with client.websocket_connect(f"/ws/meetings/{code}?token={host_token}") as ws_host:
+        _ = ws_host.receive_json()  # ice_servers
+        _ = ws_host.receive_json()  # peer_reset
+        _ = ws_host.receive_json()  # participants_update
+        init_share = ws_host.receive_json()
+        assert init_share["type"] == "share_state"
+        assert init_share["sharer_id"] is None
+
+        with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
+            _ = ws_guest.receive_json()  # ice_servers
+            _ = ws_guest.receive_json()  # peer_reset
+            _ = ws_guest.receive_json()  # participants_update
+            _ = ws_guest.receive_json()  # share_state
+
+            # Drain host notifications for guest connect
+            _ = ws_host.receive_json()  # peer_reset
+            _ = ws_host.receive_json()  # participants_update
+
+            # 1. Guest cannot share without approval or approve themselves
+            ws_guest.send_json({"type": "share_start"})
+            err1 = ws_guest.receive_json()
+            assert err1["type"] == "share_error"
+
+            ws_guest.send_json({"type": "share_approve", "target_id": g1_id})
+            err2 = ws_guest.receive_json()
+            assert err2["type"] == "share_error"
+
+            # 2. Guest requests -> Host approves -> Guest starts sharing
+            ws_guest.send_json({"type": "share_request"})
+            req_state = ws_guest.receive_json()
+            assert req_state["type"] == "share_state"
+            assert g1_id in req_state["pending_request_ids"]
+            assert ws_host.receive_json()["pending_request_ids"] == [g1_id]
+
+            ws_host.send_json({"type": "share_approve", "target_id": g1_id})
+            app_state_h = ws_host.receive_json()
+            app_state_g = ws_guest.receive_json()
+            assert g1_id in app_state_h["allowed_sharer_ids"]
+            assert g1_id in app_state_g["allowed_sharer_ids"]
+
+            ws_guest.send_json({"type": "share_start"})
+            start_h = ws_host.receive_json()
+            start_g = ws_guest.receive_json()
+            assert start_h["sharer_id"] == g1_id
+            assert start_g["sharer_id"] == g1_id
+
+            # 3. Host starting share overrides current sharer
+            ws_host.send_json({"type": "share_start"})
+            override_h = ws_host.receive_json()
+            override_g = ws_guest.receive_json()
+            assert override_h["sharer_id"] == host_id
+            assert override_g["sharer_id"] == host_id
+
+            # 4. Host stops and revokes guest permission
+            ws_host.send_json({"type": "share_stop"})
+            assert ws_host.receive_json()["sharer_id"] is None
+            assert ws_guest.receive_json()["sharer_id"] is None
+
+            ws_host.send_json({"type": "share_revoke", "target_id": g1_id})
+            rev_h = ws_host.receive_json()
+            rev_g = ws_guest.receive_json()
+            assert rev_h["allowed_sharer_ids"] == []
+            assert rev_g["allowed_sharer_ids"] == []
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
 def test_websocket_rejects_disallowed_origin(client: TestClient) -> None:
     from starlette.websockets import WebSocketDisconnect
 
@@ -799,6 +1131,89 @@ def test_host_camera_controls_and_block(client: TestClient) -> None:
         db.close()
 
 
+def test_screen_share_permissions_and_override(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Share Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+    host_id = inst["participants"][0]["id"]
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Guest One"}).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+
+    with client.websocket_connect(f"/ws/meetings/{code}?token={host_token}") as ws_host:
+        _ = ws_host.receive_json()  # ice_servers
+        _ = ws_host.receive_json()  # peer_reset
+        _ = ws_host.receive_json()  # participants_update
+        init_share = ws_host.receive_json()
+        assert init_share["type"] == "share_state"
+        assert init_share["sharer_id"] is None
+
+        with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
+            _ = ws_guest.receive_json()  # ice_servers
+            _ = ws_guest.receive_json()  # peer_reset
+            _ = ws_guest.receive_json()  # participants_update
+            _ = ws_guest.receive_json()  # share_state
+
+            # Drain host notifications for guest connect
+            _ = ws_host.receive_json()  # peer_reset
+            _ = ws_host.receive_json()  # participants_update
+
+            # 1. Guest cannot share without approval or approve themselves
+            ws_guest.send_json({"type": "share_start"})
+            err1 = ws_guest.receive_json()
+            assert err1["type"] == "share_error"
+
+            ws_guest.send_json({"type": "share_approve", "target_id": g1_id})
+            err2 = ws_guest.receive_json()
+            assert err2["type"] == "share_error"
+
+            # 2. Guest requests -> Host approves -> Guest starts sharing
+            ws_guest.send_json({"type": "share_request"})
+            req_state = ws_guest.receive_json()
+            assert req_state["type"] == "share_state"
+            assert g1_id in req_state["pending_request_ids"]
+            assert ws_host.receive_json()["pending_request_ids"] == [g1_id]
+
+            ws_host.send_json({"type": "share_approve", "target_id": g1_id})
+            app_state_h = ws_host.receive_json()
+            app_state_g = ws_guest.receive_json()
+            assert g1_id in app_state_h["allowed_sharer_ids"]
+            assert g1_id in app_state_g["allowed_sharer_ids"]
+
+            ws_guest.send_json({"type": "share_start"})
+            start_h = ws_host.receive_json()
+            start_g = ws_guest.receive_json()
+            assert start_h["sharer_id"] == g1_id
+            assert start_g["sharer_id"] == g1_id
+
+            # 3. Host starting share overrides current sharer
+            ws_host.send_json({"type": "share_start"})
+            override_h = ws_host.receive_json()
+            override_g = ws_guest.receive_json()
+            assert override_h["sharer_id"] == host_id
+            assert override_g["sharer_id"] == host_id
+
+            # 4. Host stops and revokes guest permission
+            ws_host.send_json({"type": "share_stop"})
+            assert ws_host.receive_json()["sharer_id"] is None
+            assert ws_guest.receive_json()["sharer_id"] is None
+
+            ws_host.send_json({"type": "share_revoke", "target_id": g1_id})
+            rev_h = ws_host.receive_json()
+            rev_g = ws_guest.receive_json()
+            assert rev_h["allowed_sharer_ids"] == []
+            assert rev_g["allowed_sharer_ids"] == []
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
 def test_chat_controls_enforcement_persistence_and_ws(client: TestClient) -> None:
     inst = client.post("/meetings/instant", json={"title": "Chat Controls Room"}).json()
     code = inst["meeting_code"]
@@ -838,6 +1253,7 @@ def test_chat_controls_enforcement_persistence_and_ws(client: TestClient) -> Non
         _ = ws.receive_json()  # ice_servers hello
         _ = ws.receive_json()  # peer_reset
         _ = ws.receive_json()  # initial participants_update
+        _ = ws.receive_json()  # initial share_state
 
         toggle_off = client.post(
             f"/meetings/{code}/chat-toggle", headers={"X-Room-Token": host_token}
@@ -1000,6 +1416,89 @@ def test_host_camera_controls_and_block(client: TestClient) -> None:
         db.close()
 
 
+def test_screen_share_permissions_and_override(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Share Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+    host_id = inst["participants"][0]["id"]
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Guest One"}).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+
+    with client.websocket_connect(f"/ws/meetings/{code}?token={host_token}") as ws_host:
+        _ = ws_host.receive_json()  # ice_servers
+        _ = ws_host.receive_json()  # peer_reset
+        _ = ws_host.receive_json()  # participants_update
+        init_share = ws_host.receive_json()
+        assert init_share["type"] == "share_state"
+        assert init_share["sharer_id"] is None
+
+        with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
+            _ = ws_guest.receive_json()  # ice_servers
+            _ = ws_guest.receive_json()  # peer_reset
+            _ = ws_guest.receive_json()  # participants_update
+            _ = ws_guest.receive_json()  # share_state
+
+            # Drain host notifications for guest connect
+            _ = ws_host.receive_json()  # peer_reset
+            _ = ws_host.receive_json()  # participants_update
+
+            # 1. Guest cannot share without approval or approve themselves
+            ws_guest.send_json({"type": "share_start"})
+            err1 = ws_guest.receive_json()
+            assert err1["type"] == "share_error"
+
+            ws_guest.send_json({"type": "share_approve", "target_id": g1_id})
+            err2 = ws_guest.receive_json()
+            assert err2["type"] == "share_error"
+
+            # 2. Guest requests -> Host approves -> Guest starts sharing
+            ws_guest.send_json({"type": "share_request"})
+            req_state = ws_guest.receive_json()
+            assert req_state["type"] == "share_state"
+            assert g1_id in req_state["pending_request_ids"]
+            assert ws_host.receive_json()["pending_request_ids"] == [g1_id]
+
+            ws_host.send_json({"type": "share_approve", "target_id": g1_id})
+            app_state_h = ws_host.receive_json()
+            app_state_g = ws_guest.receive_json()
+            assert g1_id in app_state_h["allowed_sharer_ids"]
+            assert g1_id in app_state_g["allowed_sharer_ids"]
+
+            ws_guest.send_json({"type": "share_start"})
+            start_h = ws_host.receive_json()
+            start_g = ws_guest.receive_json()
+            assert start_h["sharer_id"] == g1_id
+            assert start_g["sharer_id"] == g1_id
+
+            # 3. Host starting share overrides current sharer
+            ws_host.send_json({"type": "share_start"})
+            override_h = ws_host.receive_json()
+            override_g = ws_guest.receive_json()
+            assert override_h["sharer_id"] == host_id
+            assert override_g["sharer_id"] == host_id
+
+            # 4. Host stops and revokes guest permission
+            ws_host.send_json({"type": "share_stop"})
+            assert ws_host.receive_json()["sharer_id"] is None
+            assert ws_guest.receive_json()["sharer_id"] is None
+
+            ws_host.send_json({"type": "share_revoke", "target_id": g1_id})
+            rev_h = ws_host.receive_json()
+            rev_g = ws_guest.receive_json()
+            assert rev_h["allowed_sharer_ids"] == []
+            assert rev_g["allowed_sharer_ids"] == []
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
 def test_websocket_rejects_disallowed_origin(client: TestClient) -> None:
     from starlette.websockets import WebSocketDisconnect
 
@@ -1082,6 +1581,89 @@ def test_host_camera_controls_and_block(client: TestClient) -> None:
         headers={"X-Room-Token": g1_token},
     )
     assert blocked_attempt.status_code == 403
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_screen_share_permissions_and_override(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Share Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+    host_id = inst["participants"][0]["id"]
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Guest One"}).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+
+    with client.websocket_connect(f"/ws/meetings/{code}?token={host_token}") as ws_host:
+        _ = ws_host.receive_json()  # ice_servers
+        _ = ws_host.receive_json()  # peer_reset
+        _ = ws_host.receive_json()  # participants_update
+        init_share = ws_host.receive_json()
+        assert init_share["type"] == "share_state"
+        assert init_share["sharer_id"] is None
+
+        with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
+            _ = ws_guest.receive_json()  # ice_servers
+            _ = ws_guest.receive_json()  # peer_reset
+            _ = ws_guest.receive_json()  # participants_update
+            _ = ws_guest.receive_json()  # share_state
+
+            # Drain host notifications for guest connect
+            _ = ws_host.receive_json()  # peer_reset
+            _ = ws_host.receive_json()  # participants_update
+
+            # 1. Guest cannot share without approval or approve themselves
+            ws_guest.send_json({"type": "share_start"})
+            err1 = ws_guest.receive_json()
+            assert err1["type"] == "share_error"
+
+            ws_guest.send_json({"type": "share_approve", "target_id": g1_id})
+            err2 = ws_guest.receive_json()
+            assert err2["type"] == "share_error"
+
+            # 2. Guest requests -> Host approves -> Guest starts sharing
+            ws_guest.send_json({"type": "share_request"})
+            req_state = ws_guest.receive_json()
+            assert req_state["type"] == "share_state"
+            assert g1_id in req_state["pending_request_ids"]
+            assert ws_host.receive_json()["pending_request_ids"] == [g1_id]
+
+            ws_host.send_json({"type": "share_approve", "target_id": g1_id})
+            app_state_h = ws_host.receive_json()
+            app_state_g = ws_guest.receive_json()
+            assert g1_id in app_state_h["allowed_sharer_ids"]
+            assert g1_id in app_state_g["allowed_sharer_ids"]
+
+            ws_guest.send_json({"type": "share_start"})
+            start_h = ws_host.receive_json()
+            start_g = ws_guest.receive_json()
+            assert start_h["sharer_id"] == g1_id
+            assert start_g["sharer_id"] == g1_id
+
+            # 3. Host starting share overrides current sharer
+            ws_host.send_json({"type": "share_start"})
+            override_h = ws_host.receive_json()
+            override_g = ws_guest.receive_json()
+            assert override_h["sharer_id"] == host_id
+            assert override_g["sharer_id"] == host_id
+
+            # 4. Host stops and revokes guest permission
+            ws_host.send_json({"type": "share_stop"})
+            assert ws_host.receive_json()["sharer_id"] is None
+            assert ws_guest.receive_json()["sharer_id"] is None
+
+            ws_host.send_json({"type": "share_revoke", "target_id": g1_id})
+            rev_h = ws_host.receive_json()
+            rev_g = ws_guest.receive_json()
+            assert rev_h["allowed_sharer_ids"] == []
+            assert rev_g["allowed_sharer_ids"] == []
 
     db = SessionLocal()
     try:

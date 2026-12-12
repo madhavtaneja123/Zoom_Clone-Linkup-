@@ -21,6 +21,7 @@ export function useWebRtcMesh({
   participants,
   connectedIds,
   localStream,
+  screenTrack,
   enabled,
 }: {
   wsRef: React.MutableRefObject<WebSocket | null>;
@@ -29,6 +30,7 @@ export function useWebRtcMesh({
   participants: Participant[];
   connectedIds: number[];
   localStream: MediaStream | null;
+  screenTrack?: MediaStreamTrack | null;
   enabled: boolean;
 }) {
   const peersRef = useRef<Map<number, RTCPeerConnection>>(new Map());
@@ -38,6 +40,7 @@ export function useWebRtcMesh({
   const signalChainsRef = useRef<Map<number, Promise<void>>>(new Map());
   const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
   const localStreamRef = useRef<MediaStream | null>(localStream);
+  const screenTrackRef = useRef<MediaStreamTrack | null>(screenTrack ?? null);
   const selfIdRef = useRef<number | null>(selfId);
 
   const [remoteStreams, setRemoteStreams] = useState<
@@ -48,6 +51,10 @@ export function useWebRtcMesh({
   useEffect(() => {
     localStreamRef.current = localStream;
   }, [localStream]);
+
+  useEffect(() => {
+    screenTrackRef.current = screenTrack ?? null;
+  }, [screenTrack]);
 
   useEffect(() => {
     selfIdRef.current = selfId;
@@ -78,7 +85,11 @@ export function useWebRtcMesh({
         transceivers.map(async (transceiver) => {
           const kind = transceiver.receiver.track.kind;
           const track =
-            stream?.getTracks().find((t) => t.kind === kind) ?? null;
+            kind === "video"
+              ? (screenTrackRef.current ??
+                stream?.getTracks().find((t) => t.kind === "video") ??
+                null)
+              : (stream?.getTracks().find((t) => t.kind === kind) ?? null);
           try {
             await transceiver.sender.replaceTrack(track);
           } catch {
@@ -241,13 +252,13 @@ export function useWebRtcMesh({
     closeAllPeers,
   ]);
 
-  // Replace tracks on existing peers when localStream changes (no addTrack, no renegotiation)
+  // Replace tracks on existing peers when localStream or screenTrack changes (no addTrack, no renegotiation)
   useEffect(() => {
     if (!enabled || !wsConnected) return;
     peersRef.current.forEach((pc) => {
       void attachTracks(pc, localStream);
     });
-  }, [enabled, wsConnected, localStream, attachTracks]);
+  }, [enabled, wsConnected, localStream, screenTrack, attachTracks]);
 
   const handleSignal = useCallback(
     (fromId: number, signal: SignalPayload) => {

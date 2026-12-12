@@ -624,6 +624,8 @@ async def leave_meeting(
     if participant and participant.left_at is None:
         participant.left_at = datetime.now(timezone.utc)
         db.commit()
+        if manager.clear_participant_share(normalized, participant.id):
+            await manager.broadcast(normalized, manager.get_share_state(normalized))
         await _broadcast_participants(db, normalized)
 
     return {"status": "left"}
@@ -796,6 +798,10 @@ async def remove_participant(
         {"type": "participant_removed", "participant_id": target.id},
     )
     await manager.close_participant(meeting.meeting_code, target.id)
+    if manager.clear_participant_share(meeting.meeting_code, target.id):
+        await manager.broadcast(
+            meeting.meeting_code, manager.get_share_state(meeting.meeting_code)
+        )
     await _broadcast_participants(db, meeting.meeting_code)
     return {"status": "removed"}
 
@@ -1183,6 +1189,7 @@ async def end_meeting_for_all(
             participant.left_at = now
     db.commit()
 
+    manager.clear_room_share(meeting.meeting_code)
     await manager.broadcast(meeting.meeting_code, {"type": "meeting_ended"})
     refreshed = _load_meeting_or_404(db, meeting.meeting_code)
     return _to_meeting_out(refreshed)
@@ -1195,6 +1202,126 @@ def get_meeting_details(
     """Return full meeting details by 11-digit meeting_code (spaces/hyphens allowed)."""
     meeting = _load_meeting_or_404(db, meeting_code)
     return _to_meeting_detail_out(meeting)
+
+
+def _is_ws_host_or_acting_cohost(
+    meeting_code: str, participant_id: int, token_role: str | None
+) -> bool:
+    """Verify host or acting-cohost authority using token role and current room state."""
+    if token_role == "host":
+        return True
+    if token_role != "cohost":
+        return False
+    db = SessionLocal()
+    try:
+        stmt = (
+            select(Meeting)
+            .options(joinedload(Meeting.participants))
+            .where(Meeting.meeting_code == meeting_code)
+        )
+        meeting = db.scalars(stmt).unique().first()
+        if meeting is None:
+            return False
+        acting = _acting_host_participant(meeting)
+        return acting is not None and acting.id == participant_id
+    finally:
+        db.close()
+
+
+async def _handle_share_ws_message(
+    meeting_code: str,
+    websocket: WebSocket,
+    participant_id: int,
+    token_role: str | None,
+    data: dict,
+) -> None:
+    """Process screen-share control messages with token-derived identity and role."""
+    msg_type = data.get("type")
+    is_host = _is_ws_host_or_acting_cohost(
+        meeting_code, participant_id, token_role
+    )
+    state = manager.share_states.setdefault(
+        meeting_code,
+        {"sharer_id": None, "allowed_ids": set(), "pending_ids": set()},
+    )
+
+    if msg_type == "share_request":
+        if is_host or participant_id in state["allowed_ids"]:
+            return
+        state["pending_ids"].add(participant_id)
+        await manager.broadcast(
+            meeting_code, manager.get_share_state(meeting_code)
+        )
+        return
+
+    if msg_type in ("share_approve", "share_deny", "share_revoke"):
+        if not is_host:
+            await websocket.send_json(
+                {
+                    "type": "share_error",
+                    "detail": "Host permission required for screen share controls.",
+                }
+            )
+            return
+        raw_target = data.get("target_id")
+        if raw_target is None:
+            return
+        try:
+            target_id = int(raw_target)
+        except (TypeError, ValueError):
+            return
+
+        state["pending_ids"].discard(target_id)
+        if msg_type == "share_approve":
+            state["allowed_ids"].add(target_id)
+        else:
+            state["allowed_ids"].discard(target_id)
+            if msg_type == "share_revoke" and state["sharer_id"] == target_id:
+                state["sharer_id"] = None
+        await manager.broadcast(
+            meeting_code, manager.get_share_state(meeting_code)
+        )
+        return
+
+    if msg_type == "share_start":
+        if not is_host and participant_id not in state["allowed_ids"]:
+            await websocket.send_json(
+                {
+                    "type": "share_error",
+                    "detail": "Screen sharing permission required.",
+                }
+            )
+            return
+        current_sharer = state["sharer_id"]
+        if current_sharer is not None and current_sharer != participant_id:
+            if not is_host:
+                await websocket.send_json(
+                    {
+                        "type": "share_error",
+                        "detail": "Another participant is already sharing.",
+                    }
+                )
+                return
+        state["pending_ids"].discard(participant_id)
+        state["sharer_id"] = participant_id
+        await manager.broadcast(
+            meeting_code, manager.get_share_state(meeting_code)
+        )
+        return
+
+    if msg_type == "share_stop":
+        if state["sharer_id"] != participant_id and not is_host:
+            await websocket.send_json(
+                {
+                    "type": "share_error",
+                    "detail": "Only the sharer or host can stop screen sharing.",
+                }
+            )
+            return
+        state["sharer_id"] = None
+        await manager.broadcast(
+            meeting_code, manager.get_share_state(meeting_code)
+        )
 
 
 @app.websocket("/ws/meetings/{meeting_code}")
@@ -1221,6 +1348,7 @@ async def meeting_websocket(
         return
 
     participant_id = int(claims["participant_id"])
+    token_role = claims.get("role")
 
     db = SessionLocal()
     try:
@@ -1250,6 +1378,7 @@ async def meeting_websocket(
         await _broadcast_participants(db, normalized)
     finally:
         db.close()
+    await websocket.send_json(manager.get_share_state(normalized))
 
     try:
         while True:
@@ -1258,7 +1387,8 @@ async def meeting_websocket(
                 data = json.loads(raw)
             except ValueError:
                 continue
-            if data.get("type") == "rtc_signal" and data.get("target_id") is not None:
+            msg_type = data.get("type")
+            if msg_type == "rtc_signal" and data.get("target_id") is not None:
                 await manager.send_to_participant(
                     normalized,
                     int(data["target_id"]),
@@ -1268,11 +1398,26 @@ async def meeting_websocket(
                         "signal": data.get("signal"),
                     },
                 )
+            elif msg_type in (
+                "share_request",
+                "share_approve",
+                "share_deny",
+                "share_revoke",
+                "share_start",
+                "share_stop",
+            ):
+                await _handle_share_ws_message(
+                    normalized, websocket, participant_id, token_role, data
+                )
     except WebSocketDisconnect:
         pass
     finally:
         manager.disconnect(normalized, websocket)
         if not manager.has_active_connection(normalized, participant_id):
+            if manager.clear_participant_share(normalized, participant_id):
+                await manager.broadcast(
+                    normalized, manager.get_share_state(normalized)
+                )
             db = SessionLocal()
             try:
                 participant = db.get(Participant, participant_id)

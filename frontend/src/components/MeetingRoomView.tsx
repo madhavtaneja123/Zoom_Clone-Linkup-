@@ -82,12 +82,34 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
   const [connectedIds, setConnectedIds] = useState<number[]>([]);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+  const [screenStream, setScreenStream] = useState<MediaStream | null>(null);
+  const [sharerId, setSharerId] = useState<number | null>(null);
+  const [allowedSharerIds, setAllowedSharerIds] = useState<number[]>([]);
+  const [pendingShareRequestIds, setPendingShareRequestIds] = useState<
+    number[]
+  >([]);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [controlError, setControlError] = useState<string | null>(null);
   const [ending, setEnding] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const screenVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  const stopLocalScreenShare = useCallback((notifyServer = true) => {
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((track) => {
+        track.onended = null;
+        track.stop();
+      });
+      screenStreamRef.current = null;
+    }
+    setScreenStream(null);
+    if (notifyServer && wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: "share_stop" }));
+    }
+  }, []);
 
   const stopAllTracks = useCallback(() => {
     if (streamRef.current) {
@@ -110,6 +132,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     participants,
     connectedIds,
     localStream,
+    screenTrack: screenStream?.getVideoTracks()[0] ?? null,
     enabled: Boolean(meeting && roomSession && !endedNotice && !removedNotice),
   });
 
@@ -240,9 +263,14 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
         wsRef.current = null;
         setWsConnected(false);
         setConnectedIds([]);
+        setSharerId(null);
+        setAllowedSharerIds([]);
+        setPendingShareRequestIds([]);
+        stopLocalScreenShare(false);
       }
       if (event.code === 4003) {
         stopAllTracks();
+        stopLocalScreenShare(false);
         markRoomSessionRemoved(meetingCode);
         setRemovedNotice(true);
       }
@@ -259,6 +287,10 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
           message?: ChatMessage;
           chat_enabled?: boolean;
           ice_servers?: RTCIceServer[];
+          sharer_id?: number | null;
+          allowed_sharer_ids?: number[];
+          pending_request_ids?: number[];
+          detail?: string;
           from_id?: number;
           signal?: { sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit };
         };
@@ -270,6 +302,24 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
           typeof msg.participant_id === "number"
         ) {
           resetPeerRef.current(msg.participant_id);
+        } else if (msg.type === "share_state") {
+          const nextSharerId =
+            typeof msg.sharer_id === "number" ? msg.sharer_id : null;
+          setSharerId(nextSharerId);
+          setAllowedSharerIds(
+            Array.isArray(msg.allowed_sharer_ids) ? msg.allowed_sharer_ids : []
+          );
+          setPendingShareRequestIds(
+            Array.isArray(msg.pending_request_ids)
+              ? msg.pending_request_ids
+              : []
+          );
+          if (screenStreamRef.current && nextSharerId !== participantId) {
+            stopLocalScreenShare(false);
+          }
+        } else if (msg.type === "share_error") {
+          stopLocalScreenShare(false);
+          if (msg.detail) setControlError(msg.detail);
         } else if (msg.type === "participants_update" && msg.participants) {
           setParticipants(msg.participants);
           if (Array.isArray(msg.connected_ids)) {
@@ -321,10 +371,12 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
           msg.participant_id === participantId
         ) {
           stopAllTracks();
+          stopLocalScreenShare(false);
           markRoomSessionRemoved(meetingCode);
           setRemovedNotice(true);
         } else if (msg.type === "meeting_ended") {
           stopAllTracks();
+          stopLocalScreenShare(false);
           clearRoomSession(meetingCode);
           setEndedNotice(true);
         }
@@ -336,6 +388,10 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     return () => {
       setWsConnected(false);
       setConnectedIds([]);
+      setSharerId(null);
+      setAllowedSharerIds([]);
+      setPendingShareRequestIds([]);
+      stopLocalScreenShare(false);
       ws.close();
       if (wsRef.current === ws) wsRef.current = null;
     };
@@ -348,6 +404,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     endedNotice,
     removedNotice,
     stopAllTracks,
+    stopLocalScreenShare,
   ]);
 
   // Sync mute state on existing audio track without tearing down video
@@ -435,8 +492,48 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
   useEffect(() => {
     return () => {
       stopAllTracks();
+      stopLocalScreenShare(false);
     };
-  }, [stopAllTracks]);
+  }, [stopAllTracks, stopLocalScreenShare]);
+
+  const sendShareControl = useCallback(
+    (payload: Record<string, unknown>) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify(payload));
+    },
+    []
+  );
+
+  const handleStartScreenShare = async () => {
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.getDisplayMedia
+    ) {
+      return;
+    }
+    setControlError(null);
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false,
+      });
+      const track = stream.getVideoTracks()[0];
+      if (!track) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      stopLocalScreenShare(false);
+      track.onended = () => {
+        stopLocalScreenShare(true);
+      };
+      screenStreamRef.current = stream;
+      setScreenStream(stream);
+      sendShareControl({ type: "share_start" });
+    } catch {
+      // User cancelled screen picker
+    }
+  };
 
   const handleCopyInvite = async () => {
     if (!meeting) return;
@@ -451,6 +548,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
 
   const handleLeave = async () => {
     stopAllTracks();
+    stopLocalScreenShare(true);
     if (meeting && roomSession) {
       try {
         await leaveMeeting(meeting.meeting_code, roomSession.token);
@@ -628,6 +726,25 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     );
   };
 
+  const activeSharer =
+    sharerId !== null
+      ? participants.find((p) => p.id === sharerId) ?? null
+      : null;
+  const sharerStream = activeSharer
+    ? activeSharer.id === roomSession?.participantId
+      ? screenStream
+      : remoteStreams[activeSharer.id] ?? null
+    : null;
+
+  useEffect(() => {
+    const el = screenVideoRef.current;
+    if (!el || !sharerStream) return;
+    if (el.srcObject !== sharerStream) {
+      el.srcObject = sharerStream;
+    }
+    el.play().catch(() => {});
+  }, [sharerStream]);
+
   if (loading) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-surface-meeting px-4 text-white">
@@ -718,6 +835,18 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
   );
   const selfCanChat = selfParticipant?.can_chat ?? true;
   const selfCanVideo = hasHostControl || (selfParticipant?.can_video ?? true);
+  const canScreenShare =
+    typeof navigator !== "undefined" &&
+    Boolean(navigator.mediaDevices?.getDisplayMedia);
+  const selfIsSharing =
+    roomSession !== null && sharerId === roomSession.participantId;
+  const selfCanShare =
+    hasHostControl ||
+    (roomSession !== null &&
+      allowedSharerIds.includes(roomSession.participantId));
+  const selfShareRequested =
+    roomSession !== null &&
+    pendingShareRequestIds.includes(roomSession.participantId);
 
   return (
     <div className="flex min-h-screen flex-col justify-between bg-surface-meeting text-white">
@@ -810,6 +939,100 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
               </div>
             )}
 
+            {hasHostControl && pendingShareRequestIds.length > 0 && (
+              <div className="space-y-2 rounded-xl border border-sky-400/30 bg-sky-950/30 px-4 py-3 text-xs text-sky-100">
+                {pendingShareRequestIds.map((reqId) => {
+                  const requester = participants.find((p) => p.id === reqId);
+                  if (!requester) return null;
+                  return (
+                    <div
+                      key={reqId}
+                      className="flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <span>
+                        <strong className="font-semibold text-white">
+                          {requester.display_name}
+                        </strong>{" "}
+                        requested to share their screen.
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            sendShareControl({
+                              type: "share_approve",
+                              target_id: reqId,
+                            })
+                          }
+                          className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            sendShareControl({
+                              type: "share_deny",
+                              target_id: reqId,
+                            })
+                          }
+                          className="rounded-lg bg-white/15 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/25"
+                        >
+                          Deny
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {activeSharer && (
+              <div className="overflow-hidden rounded-2xl border border-white/15 bg-black/80">
+                <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-2 text-xs">
+                  <span className="font-semibold text-sky-200">
+                    {activeSharer.id === roomSession?.participantId
+                      ? "You are sharing your screen"
+                      : `${activeSharer.display_name} is sharing their screen`}
+                  </span>
+                  {(activeSharer.id === roomSession?.participantId ||
+                    hasHostControl) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (activeSharer.id === roomSession?.participantId) {
+                          stopLocalScreenShare(true);
+                        } else {
+                          sendShareControl({
+                            type: "share_revoke",
+                            target_id: activeSharer.id,
+                          });
+                        }
+                      }}
+                      className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-700"
+                    >
+                      Stop Sharing
+                    </button>
+                  )}
+                </div>
+                <div className="flex h-80 w-full items-center justify-center bg-black sm:h-[420px]">
+                  {sharerStream && sharerStream.getVideoTracks().length > 0 ? (
+                    <video
+                      ref={screenVideoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className="h-full w-full object-contain"
+                    />
+                  ) : (
+                    <span className="text-xs text-white/60">
+                      Connecting screen share...
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               {participants.map((p) => {
                 const isSelf = roomSession?.participantId === p.id;
@@ -822,6 +1045,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
                 const tileStream = isSelf
                   ? localStream
                   : remoteStreams[p.id] ?? null;
+                const isSharing = sharerId === p.id;
 
                 return (
                   <VideoTile
@@ -830,9 +1054,11 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
                     roleLabel={roleLabel}
                     isMuted={p.is_muted}
                     isVideoOn={
-                      isSelf
-                        ? Boolean(videoOn && !mediaError && selfCanVideo)
-                        : p.is_video_on ?? true
+                      isSharing
+                        ? false
+                        : isSelf
+                          ? Boolean(videoOn && !mediaError && selfCanVideo)
+                          : p.is_video_on ?? true
                     }
                     stream={tileStream}
                     isLocal={isSelf}
@@ -1046,6 +1272,21 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
                             Make Co-Host
                           </button>
                         )}
+                        {(sharerId === p.id ||
+                          allowedSharerIds.includes(p.id)) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              sendShareControl({
+                                type: "share_revoke",
+                                target_id: p.id,
+                              })
+                            }
+                            className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-sky-200 hover:bg-white/15"
+                          >
+                            {sharerId === p.id ? "Stop Share" : "Revoke Share"}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleRemoveParticipant(p.id)}
@@ -1096,6 +1337,34 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
                 : "Start Video"
               : "Camera Blocked"}
           </button>
+
+          {canScreenShare &&
+            (selfIsSharing ? (
+              <button
+                type="button"
+                onClick={() => stopLocalScreenShare(true)}
+                className="rounded-full bg-brand-blue px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-brand-blue-hover"
+              >
+                Stop Sharing
+              </button>
+            ) : selfCanShare ? (
+              <button
+                type="button"
+                onClick={handleStartScreenShare}
+                className="rounded-full bg-white/15 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-white/25"
+              >
+                Share Screen
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={selfShareRequested}
+                onClick={() => sendShareControl({ type: "share_request" })}
+                className="rounded-full bg-white/15 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-white/25 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {selfShareRequested ? "Share Requested" : "Request to Share"}
+              </button>
+            ))}
 
           {canEndForAll ? (
             <button
