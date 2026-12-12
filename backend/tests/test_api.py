@@ -215,12 +215,15 @@ def test_screen_share_permissions_and_override(client: TestClient) -> None:
         init_share = ws_host.receive_json()
         assert init_share["type"] == "share_state"
         assert init_share["sharer_id"] is None
+        init_wb = ws_host.receive_json()
+        assert init_wb == {"type": "whiteboard_state", "open": False, "strokes": []}
 
         with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
             _ = ws_guest.receive_json()  # ice_servers
             _ = ws_guest.receive_json()  # peer_reset
             _ = ws_guest.receive_json()  # participants_update
             _ = ws_guest.receive_json()  # share_state
+            _ = ws_guest.receive_json()  # whiteboard_state
 
             # Drain host notifications for guest connect
             _ = ws_host.receive_json()  # peer_reset
@@ -271,6 +274,110 @@ def test_screen_share_permissions_and_override(client: TestClient) -> None:
             rev_g = ws_guest.receive_json()
             assert rev_h["allowed_sharer_ids"] == []
             assert rev_g["allowed_sharer_ids"] == []
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_whiteboard_permissions_and_state(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "WB Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Viewer"}).json()
+    g1_token = g1["token"]
+
+    with client.websocket_connect(f"/ws/meetings/{code}?token={host_token}") as ws_host:
+        for _ in range(5):
+            _ = ws_host.receive_json()
+
+        with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
+            for _ in range(5):
+                _ = ws_guest.receive_json()
+            _ = ws_host.receive_json()  # peer_reset
+            _ = ws_host.receive_json()  # participants_update
+
+            # 1. Non-host cannot open or draw on whiteboard
+            ws_guest.send_json({"type": "wb_open"})
+            assert ws_guest.receive_json()["type"] == "whiteboard_error"
+
+            ws_guest.send_json(
+                {
+                    "type": "wb_strokes",
+                    "strokes": [
+                        {
+                            "id": "s-bad",
+                            "tool": "pen",
+                            "color": "#ffffff",
+                            "width": 4,
+                            "points": [[0.1, 0.2]],
+                        }
+                    ],
+                }
+            )
+            assert ws_guest.receive_json()["type"] == "whiteboard_error"
+
+            # 2. Host opens whiteboard and sends batched stroke
+            ws_host.send_json({"type": "wb_open"})
+            assert ws_host.receive_json() == {"type": "wb_visibility", "open": True}
+            assert ws_guest.receive_json() == {"type": "wb_visibility", "open": True}
+
+            ws_host.send_json(
+                {
+                    "type": "wb_strokes",
+                    "strokes": [
+                        {
+                            "id": "s1",
+                            "tool": "pen",
+                            "color": "#38bdf8",
+                            "width": 4,
+                            "points": [[0.1, 0.1], [0.2, 0.2]],
+                        }
+                    ],
+                }
+            )
+            assert ws_host.receive_json()["type"] == "wb_strokes"
+            assert ws_guest.receive_json()["type"] == "wb_strokes"
+
+            # 3. Late joiner receives open whiteboard and strokes
+            g2 = client.post(f"/meetings/{code}/join", json={"display_name": "Late"}).json()
+            with client.websocket_connect(f"/ws/meetings/{code}?token={g2['token']}") as ws_late:
+                _ = ws_late.receive_json()  # ice_servers
+                _ = ws_late.receive_json()  # peer_reset
+                _ = ws_late.receive_json()  # participants_update
+                _ = ws_late.receive_json()  # share_state
+                wb_state = ws_late.receive_json()
+                assert wb_state["type"] == "whiteboard_state"
+                assert wb_state["open"] is True
+                assert len(wb_state["strokes"]) == 1
+                assert wb_state["strokes"][0]["id"] == "s1"
+
+            # 4. Undo removes stroke; end_meeting_for_all clears board state
+            ws_host.send_json({"type": "wb_undo"})
+            while True:
+                undo_h = ws_host.receive_json()
+                if undo_h.get("type") == "whiteboard_state":
+                    break
+            while True:
+                undo_g = ws_guest.receive_json()
+                if undo_g.get("type") == "whiteboard_state":
+                    break
+            assert undo_h["strokes"] == []
+            assert undo_g["strokes"] == []
+
+            assert (
+                client.post(f"/meetings/{code}/end", headers={"X-Room-Token": host_token}).status_code
+                == 200
+            )
+            from backend.ws import manager as ws_manager
+            assert ws_manager.get_whiteboard_state(code)["open"] is False
+            assert ws_manager.get_whiteboard_state(code)["strokes"] == []
 
     db = SessionLocal()
     try:
@@ -518,12 +625,15 @@ def test_screen_share_permissions_and_override(client: TestClient) -> None:
         init_share = ws_host.receive_json()
         assert init_share["type"] == "share_state"
         assert init_share["sharer_id"] is None
+        init_wb = ws_host.receive_json()
+        assert init_wb == {"type": "whiteboard_state", "open": False, "strokes": []}
 
         with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
             _ = ws_guest.receive_json()  # ice_servers
             _ = ws_guest.receive_json()  # peer_reset
             _ = ws_guest.receive_json()  # participants_update
             _ = ws_guest.receive_json()  # share_state
+            _ = ws_guest.receive_json()  # whiteboard_state
 
             # Drain host notifications for guest connect
             _ = ws_host.receive_json()  # peer_reset
@@ -574,6 +684,110 @@ def test_screen_share_permissions_and_override(client: TestClient) -> None:
             rev_g = ws_guest.receive_json()
             assert rev_h["allowed_sharer_ids"] == []
             assert rev_g["allowed_sharer_ids"] == []
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_whiteboard_permissions_and_state(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "WB Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Viewer"}).json()
+    g1_token = g1["token"]
+
+    with client.websocket_connect(f"/ws/meetings/{code}?token={host_token}") as ws_host:
+        for _ in range(5):
+            _ = ws_host.receive_json()
+
+        with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
+            for _ in range(5):
+                _ = ws_guest.receive_json()
+            _ = ws_host.receive_json()  # peer_reset
+            _ = ws_host.receive_json()  # participants_update
+
+            # 1. Non-host cannot open or draw on whiteboard
+            ws_guest.send_json({"type": "wb_open"})
+            assert ws_guest.receive_json()["type"] == "whiteboard_error"
+
+            ws_guest.send_json(
+                {
+                    "type": "wb_strokes",
+                    "strokes": [
+                        {
+                            "id": "s-bad",
+                            "tool": "pen",
+                            "color": "#ffffff",
+                            "width": 4,
+                            "points": [[0.1, 0.2]],
+                        }
+                    ],
+                }
+            )
+            assert ws_guest.receive_json()["type"] == "whiteboard_error"
+
+            # 2. Host opens whiteboard and sends batched stroke
+            ws_host.send_json({"type": "wb_open"})
+            assert ws_host.receive_json() == {"type": "wb_visibility", "open": True}
+            assert ws_guest.receive_json() == {"type": "wb_visibility", "open": True}
+
+            ws_host.send_json(
+                {
+                    "type": "wb_strokes",
+                    "strokes": [
+                        {
+                            "id": "s1",
+                            "tool": "pen",
+                            "color": "#38bdf8",
+                            "width": 4,
+                            "points": [[0.1, 0.1], [0.2, 0.2]],
+                        }
+                    ],
+                }
+            )
+            assert ws_host.receive_json()["type"] == "wb_strokes"
+            assert ws_guest.receive_json()["type"] == "wb_strokes"
+
+            # 3. Late joiner receives open whiteboard and strokes
+            g2 = client.post(f"/meetings/{code}/join", json={"display_name": "Late"}).json()
+            with client.websocket_connect(f"/ws/meetings/{code}?token={g2['token']}") as ws_late:
+                _ = ws_late.receive_json()  # ice_servers
+                _ = ws_late.receive_json()  # peer_reset
+                _ = ws_late.receive_json()  # participants_update
+                _ = ws_late.receive_json()  # share_state
+                wb_state = ws_late.receive_json()
+                assert wb_state["type"] == "whiteboard_state"
+                assert wb_state["open"] is True
+                assert len(wb_state["strokes"]) == 1
+                assert wb_state["strokes"][0]["id"] == "s1"
+
+            # 4. Undo removes stroke; end_meeting_for_all clears board state
+            ws_host.send_json({"type": "wb_undo"})
+            while True:
+                undo_h = ws_host.receive_json()
+                if undo_h.get("type") == "whiteboard_state":
+                    break
+            while True:
+                undo_g = ws_guest.receive_json()
+                if undo_g.get("type") == "whiteboard_state":
+                    break
+            assert undo_h["strokes"] == []
+            assert undo_g["strokes"] == []
+
+            assert (
+                client.post(f"/meetings/{code}/end", headers={"X-Room-Token": host_token}).status_code
+                == 200
+            )
+            from backend.ws import manager as ws_manager
+            assert ws_manager.get_whiteboard_state(code)["open"] is False
+            assert ws_manager.get_whiteboard_state(code)["strokes"] == []
 
     db = SessionLocal()
     try:
@@ -694,12 +908,15 @@ def test_screen_share_permissions_and_override(client: TestClient) -> None:
         init_share = ws_host.receive_json()
         assert init_share["type"] == "share_state"
         assert init_share["sharer_id"] is None
+        init_wb = ws_host.receive_json()
+        assert init_wb == {"type": "whiteboard_state", "open": False, "strokes": []}
 
         with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
             _ = ws_guest.receive_json()  # ice_servers
             _ = ws_guest.receive_json()  # peer_reset
             _ = ws_guest.receive_json()  # participants_update
             _ = ws_guest.receive_json()  # share_state
+            _ = ws_guest.receive_json()  # whiteboard_state
 
             # Drain host notifications for guest connect
             _ = ws_host.receive_json()  # peer_reset
@@ -750,6 +967,110 @@ def test_screen_share_permissions_and_override(client: TestClient) -> None:
             rev_g = ws_guest.receive_json()
             assert rev_h["allowed_sharer_ids"] == []
             assert rev_g["allowed_sharer_ids"] == []
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_whiteboard_permissions_and_state(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "WB Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Viewer"}).json()
+    g1_token = g1["token"]
+
+    with client.websocket_connect(f"/ws/meetings/{code}?token={host_token}") as ws_host:
+        for _ in range(5):
+            _ = ws_host.receive_json()
+
+        with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
+            for _ in range(5):
+                _ = ws_guest.receive_json()
+            _ = ws_host.receive_json()  # peer_reset
+            _ = ws_host.receive_json()  # participants_update
+
+            # 1. Non-host cannot open or draw on whiteboard
+            ws_guest.send_json({"type": "wb_open"})
+            assert ws_guest.receive_json()["type"] == "whiteboard_error"
+
+            ws_guest.send_json(
+                {
+                    "type": "wb_strokes",
+                    "strokes": [
+                        {
+                            "id": "s-bad",
+                            "tool": "pen",
+                            "color": "#ffffff",
+                            "width": 4,
+                            "points": [[0.1, 0.2]],
+                        }
+                    ],
+                }
+            )
+            assert ws_guest.receive_json()["type"] == "whiteboard_error"
+
+            # 2. Host opens whiteboard and sends batched stroke
+            ws_host.send_json({"type": "wb_open"})
+            assert ws_host.receive_json() == {"type": "wb_visibility", "open": True}
+            assert ws_guest.receive_json() == {"type": "wb_visibility", "open": True}
+
+            ws_host.send_json(
+                {
+                    "type": "wb_strokes",
+                    "strokes": [
+                        {
+                            "id": "s1",
+                            "tool": "pen",
+                            "color": "#38bdf8",
+                            "width": 4,
+                            "points": [[0.1, 0.1], [0.2, 0.2]],
+                        }
+                    ],
+                }
+            )
+            assert ws_host.receive_json()["type"] == "wb_strokes"
+            assert ws_guest.receive_json()["type"] == "wb_strokes"
+
+            # 3. Late joiner receives open whiteboard and strokes
+            g2 = client.post(f"/meetings/{code}/join", json={"display_name": "Late"}).json()
+            with client.websocket_connect(f"/ws/meetings/{code}?token={g2['token']}") as ws_late:
+                _ = ws_late.receive_json()  # ice_servers
+                _ = ws_late.receive_json()  # peer_reset
+                _ = ws_late.receive_json()  # participants_update
+                _ = ws_late.receive_json()  # share_state
+                wb_state = ws_late.receive_json()
+                assert wb_state["type"] == "whiteboard_state"
+                assert wb_state["open"] is True
+                assert len(wb_state["strokes"]) == 1
+                assert wb_state["strokes"][0]["id"] == "s1"
+
+            # 4. Undo removes stroke; end_meeting_for_all clears board state
+            ws_host.send_json({"type": "wb_undo"})
+            while True:
+                undo_h = ws_host.receive_json()
+                if undo_h.get("type") == "whiteboard_state":
+                    break
+            while True:
+                undo_g = ws_guest.receive_json()
+                if undo_g.get("type") == "whiteboard_state":
+                    break
+            assert undo_h["strokes"] == []
+            assert undo_g["strokes"] == []
+
+            assert (
+                client.post(f"/meetings/{code}/end", headers={"X-Room-Token": host_token}).status_code
+                == 200
+            )
+            from backend.ws import manager as ws_manager
+            assert ws_manager.get_whiteboard_state(code)["open"] is False
+            assert ws_manager.get_whiteboard_state(code)["strokes"] == []
 
     db = SessionLocal()
     try:
@@ -971,12 +1292,15 @@ def test_screen_share_permissions_and_override(client: TestClient) -> None:
         init_share = ws_host.receive_json()
         assert init_share["type"] == "share_state"
         assert init_share["sharer_id"] is None
+        init_wb = ws_host.receive_json()
+        assert init_wb == {"type": "whiteboard_state", "open": False, "strokes": []}
 
         with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
             _ = ws_guest.receive_json()  # ice_servers
             _ = ws_guest.receive_json()  # peer_reset
             _ = ws_guest.receive_json()  # participants_update
             _ = ws_guest.receive_json()  # share_state
+            _ = ws_guest.receive_json()  # whiteboard_state
 
             # Drain host notifications for guest connect
             _ = ws_host.receive_json()  # peer_reset
@@ -1027,6 +1351,110 @@ def test_screen_share_permissions_and_override(client: TestClient) -> None:
             rev_g = ws_guest.receive_json()
             assert rev_h["allowed_sharer_ids"] == []
             assert rev_g["allowed_sharer_ids"] == []
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_whiteboard_permissions_and_state(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "WB Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Viewer"}).json()
+    g1_token = g1["token"]
+
+    with client.websocket_connect(f"/ws/meetings/{code}?token={host_token}") as ws_host:
+        for _ in range(5):
+            _ = ws_host.receive_json()
+
+        with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
+            for _ in range(5):
+                _ = ws_guest.receive_json()
+            _ = ws_host.receive_json()  # peer_reset
+            _ = ws_host.receive_json()  # participants_update
+
+            # 1. Non-host cannot open or draw on whiteboard
+            ws_guest.send_json({"type": "wb_open"})
+            assert ws_guest.receive_json()["type"] == "whiteboard_error"
+
+            ws_guest.send_json(
+                {
+                    "type": "wb_strokes",
+                    "strokes": [
+                        {
+                            "id": "s-bad",
+                            "tool": "pen",
+                            "color": "#ffffff",
+                            "width": 4,
+                            "points": [[0.1, 0.2]],
+                        }
+                    ],
+                }
+            )
+            assert ws_guest.receive_json()["type"] == "whiteboard_error"
+
+            # 2. Host opens whiteboard and sends batched stroke
+            ws_host.send_json({"type": "wb_open"})
+            assert ws_host.receive_json() == {"type": "wb_visibility", "open": True}
+            assert ws_guest.receive_json() == {"type": "wb_visibility", "open": True}
+
+            ws_host.send_json(
+                {
+                    "type": "wb_strokes",
+                    "strokes": [
+                        {
+                            "id": "s1",
+                            "tool": "pen",
+                            "color": "#38bdf8",
+                            "width": 4,
+                            "points": [[0.1, 0.1], [0.2, 0.2]],
+                        }
+                    ],
+                }
+            )
+            assert ws_host.receive_json()["type"] == "wb_strokes"
+            assert ws_guest.receive_json()["type"] == "wb_strokes"
+
+            # 3. Late joiner receives open whiteboard and strokes
+            g2 = client.post(f"/meetings/{code}/join", json={"display_name": "Late"}).json()
+            with client.websocket_connect(f"/ws/meetings/{code}?token={g2['token']}") as ws_late:
+                _ = ws_late.receive_json()  # ice_servers
+                _ = ws_late.receive_json()  # peer_reset
+                _ = ws_late.receive_json()  # participants_update
+                _ = ws_late.receive_json()  # share_state
+                wb_state = ws_late.receive_json()
+                assert wb_state["type"] == "whiteboard_state"
+                assert wb_state["open"] is True
+                assert len(wb_state["strokes"]) == 1
+                assert wb_state["strokes"][0]["id"] == "s1"
+
+            # 4. Undo removes stroke; end_meeting_for_all clears board state
+            ws_host.send_json({"type": "wb_undo"})
+            while True:
+                undo_h = ws_host.receive_json()
+                if undo_h.get("type") == "whiteboard_state":
+                    break
+            while True:
+                undo_g = ws_guest.receive_json()
+                if undo_g.get("type") == "whiteboard_state":
+                    break
+            assert undo_h["strokes"] == []
+            assert undo_g["strokes"] == []
+
+            assert (
+                client.post(f"/meetings/{code}/end", headers={"X-Room-Token": host_token}).status_code
+                == 200
+            )
+            from backend.ws import manager as ws_manager
+            assert ws_manager.get_whiteboard_state(code)["open"] is False
+            assert ws_manager.get_whiteboard_state(code)["strokes"] == []
 
     db = SessionLocal()
     try:
@@ -1147,12 +1575,15 @@ def test_screen_share_permissions_and_override(client: TestClient) -> None:
         init_share = ws_host.receive_json()
         assert init_share["type"] == "share_state"
         assert init_share["sharer_id"] is None
+        init_wb = ws_host.receive_json()
+        assert init_wb == {"type": "whiteboard_state", "open": False, "strokes": []}
 
         with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
             _ = ws_guest.receive_json()  # ice_servers
             _ = ws_guest.receive_json()  # peer_reset
             _ = ws_guest.receive_json()  # participants_update
             _ = ws_guest.receive_json()  # share_state
+            _ = ws_guest.receive_json()  # whiteboard_state
 
             # Drain host notifications for guest connect
             _ = ws_host.receive_json()  # peer_reset
@@ -1214,6 +1645,110 @@ def test_screen_share_permissions_and_override(client: TestClient) -> None:
         db.close()
 
 
+def test_whiteboard_permissions_and_state(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "WB Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Viewer"}).json()
+    g1_token = g1["token"]
+
+    with client.websocket_connect(f"/ws/meetings/{code}?token={host_token}") as ws_host:
+        for _ in range(5):
+            _ = ws_host.receive_json()
+
+        with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
+            for _ in range(5):
+                _ = ws_guest.receive_json()
+            _ = ws_host.receive_json()  # peer_reset
+            _ = ws_host.receive_json()  # participants_update
+
+            # 1. Non-host cannot open or draw on whiteboard
+            ws_guest.send_json({"type": "wb_open"})
+            assert ws_guest.receive_json()["type"] == "whiteboard_error"
+
+            ws_guest.send_json(
+                {
+                    "type": "wb_strokes",
+                    "strokes": [
+                        {
+                            "id": "s-bad",
+                            "tool": "pen",
+                            "color": "#ffffff",
+                            "width": 4,
+                            "points": [[0.1, 0.2]],
+                        }
+                    ],
+                }
+            )
+            assert ws_guest.receive_json()["type"] == "whiteboard_error"
+
+            # 2. Host opens whiteboard and sends batched stroke
+            ws_host.send_json({"type": "wb_open"})
+            assert ws_host.receive_json() == {"type": "wb_visibility", "open": True}
+            assert ws_guest.receive_json() == {"type": "wb_visibility", "open": True}
+
+            ws_host.send_json(
+                {
+                    "type": "wb_strokes",
+                    "strokes": [
+                        {
+                            "id": "s1",
+                            "tool": "pen",
+                            "color": "#38bdf8",
+                            "width": 4,
+                            "points": [[0.1, 0.1], [0.2, 0.2]],
+                        }
+                    ],
+                }
+            )
+            assert ws_host.receive_json()["type"] == "wb_strokes"
+            assert ws_guest.receive_json()["type"] == "wb_strokes"
+
+            # 3. Late joiner receives open whiteboard and strokes
+            g2 = client.post(f"/meetings/{code}/join", json={"display_name": "Late"}).json()
+            with client.websocket_connect(f"/ws/meetings/{code}?token={g2['token']}") as ws_late:
+                _ = ws_late.receive_json()  # ice_servers
+                _ = ws_late.receive_json()  # peer_reset
+                _ = ws_late.receive_json()  # participants_update
+                _ = ws_late.receive_json()  # share_state
+                wb_state = ws_late.receive_json()
+                assert wb_state["type"] == "whiteboard_state"
+                assert wb_state["open"] is True
+                assert len(wb_state["strokes"]) == 1
+                assert wb_state["strokes"][0]["id"] == "s1"
+
+            # 4. Undo removes stroke; end_meeting_for_all clears board state
+            ws_host.send_json({"type": "wb_undo"})
+            while True:
+                undo_h = ws_host.receive_json()
+                if undo_h.get("type") == "whiteboard_state":
+                    break
+            while True:
+                undo_g = ws_guest.receive_json()
+                if undo_g.get("type") == "whiteboard_state":
+                    break
+            assert undo_h["strokes"] == []
+            assert undo_g["strokes"] == []
+
+            assert (
+                client.post(f"/meetings/{code}/end", headers={"X-Room-Token": host_token}).status_code
+                == 200
+            )
+            from backend.ws import manager as ws_manager
+            assert ws_manager.get_whiteboard_state(code)["open"] is False
+            assert ws_manager.get_whiteboard_state(code)["strokes"] == []
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
 def test_chat_controls_enforcement_persistence_and_ws(client: TestClient) -> None:
     inst = client.post("/meetings/instant", json={"title": "Chat Controls Room"}).json()
     code = inst["meeting_code"]
@@ -1254,6 +1789,7 @@ def test_chat_controls_enforcement_persistence_and_ws(client: TestClient) -> Non
         _ = ws.receive_json()  # peer_reset
         _ = ws.receive_json()  # initial participants_update
         _ = ws.receive_json()  # initial share_state
+        _ = ws.receive_json()  # initial whiteboard_state
 
         toggle_off = client.post(
             f"/meetings/{code}/chat-toggle", headers={"X-Room-Token": host_token}
@@ -1432,12 +1968,15 @@ def test_screen_share_permissions_and_override(client: TestClient) -> None:
         init_share = ws_host.receive_json()
         assert init_share["type"] == "share_state"
         assert init_share["sharer_id"] is None
+        init_wb = ws_host.receive_json()
+        assert init_wb == {"type": "whiteboard_state", "open": False, "strokes": []}
 
         with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
             _ = ws_guest.receive_json()  # ice_servers
             _ = ws_guest.receive_json()  # peer_reset
             _ = ws_guest.receive_json()  # participants_update
             _ = ws_guest.receive_json()  # share_state
+            _ = ws_guest.receive_json()  # whiteboard_state
 
             # Drain host notifications for guest connect
             _ = ws_host.receive_json()  # peer_reset
@@ -1488,6 +2027,110 @@ def test_screen_share_permissions_and_override(client: TestClient) -> None:
             rev_g = ws_guest.receive_json()
             assert rev_h["allowed_sharer_ids"] == []
             assert rev_g["allowed_sharer_ids"] == []
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_whiteboard_permissions_and_state(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "WB Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Viewer"}).json()
+    g1_token = g1["token"]
+
+    with client.websocket_connect(f"/ws/meetings/{code}?token={host_token}") as ws_host:
+        for _ in range(5):
+            _ = ws_host.receive_json()
+
+        with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
+            for _ in range(5):
+                _ = ws_guest.receive_json()
+            _ = ws_host.receive_json()  # peer_reset
+            _ = ws_host.receive_json()  # participants_update
+
+            # 1. Non-host cannot open or draw on whiteboard
+            ws_guest.send_json({"type": "wb_open"})
+            assert ws_guest.receive_json()["type"] == "whiteboard_error"
+
+            ws_guest.send_json(
+                {
+                    "type": "wb_strokes",
+                    "strokes": [
+                        {
+                            "id": "s-bad",
+                            "tool": "pen",
+                            "color": "#ffffff",
+                            "width": 4,
+                            "points": [[0.1, 0.2]],
+                        }
+                    ],
+                }
+            )
+            assert ws_guest.receive_json()["type"] == "whiteboard_error"
+
+            # 2. Host opens whiteboard and sends batched stroke
+            ws_host.send_json({"type": "wb_open"})
+            assert ws_host.receive_json() == {"type": "wb_visibility", "open": True}
+            assert ws_guest.receive_json() == {"type": "wb_visibility", "open": True}
+
+            ws_host.send_json(
+                {
+                    "type": "wb_strokes",
+                    "strokes": [
+                        {
+                            "id": "s1",
+                            "tool": "pen",
+                            "color": "#38bdf8",
+                            "width": 4,
+                            "points": [[0.1, 0.1], [0.2, 0.2]],
+                        }
+                    ],
+                }
+            )
+            assert ws_host.receive_json()["type"] == "wb_strokes"
+            assert ws_guest.receive_json()["type"] == "wb_strokes"
+
+            # 3. Late joiner receives open whiteboard and strokes
+            g2 = client.post(f"/meetings/{code}/join", json={"display_name": "Late"}).json()
+            with client.websocket_connect(f"/ws/meetings/{code}?token={g2['token']}") as ws_late:
+                _ = ws_late.receive_json()  # ice_servers
+                _ = ws_late.receive_json()  # peer_reset
+                _ = ws_late.receive_json()  # participants_update
+                _ = ws_late.receive_json()  # share_state
+                wb_state = ws_late.receive_json()
+                assert wb_state["type"] == "whiteboard_state"
+                assert wb_state["open"] is True
+                assert len(wb_state["strokes"]) == 1
+                assert wb_state["strokes"][0]["id"] == "s1"
+
+            # 4. Undo removes stroke; end_meeting_for_all clears board state
+            ws_host.send_json({"type": "wb_undo"})
+            while True:
+                undo_h = ws_host.receive_json()
+                if undo_h.get("type") == "whiteboard_state":
+                    break
+            while True:
+                undo_g = ws_guest.receive_json()
+                if undo_g.get("type") == "whiteboard_state":
+                    break
+            assert undo_h["strokes"] == []
+            assert undo_g["strokes"] == []
+
+            assert (
+                client.post(f"/meetings/{code}/end", headers={"X-Room-Token": host_token}).status_code
+                == 200
+            )
+            from backend.ws import manager as ws_manager
+            assert ws_manager.get_whiteboard_state(code)["open"] is False
+            assert ws_manager.get_whiteboard_state(code)["strokes"] == []
 
     db = SessionLocal()
     try:
@@ -1608,12 +2251,15 @@ def test_screen_share_permissions_and_override(client: TestClient) -> None:
         init_share = ws_host.receive_json()
         assert init_share["type"] == "share_state"
         assert init_share["sharer_id"] is None
+        init_wb = ws_host.receive_json()
+        assert init_wb == {"type": "whiteboard_state", "open": False, "strokes": []}
 
         with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
             _ = ws_guest.receive_json()  # ice_servers
             _ = ws_guest.receive_json()  # peer_reset
             _ = ws_guest.receive_json()  # participants_update
             _ = ws_guest.receive_json()  # share_state
+            _ = ws_guest.receive_json()  # whiteboard_state
 
             # Drain host notifications for guest connect
             _ = ws_host.receive_json()  # peer_reset
@@ -1664,6 +2310,110 @@ def test_screen_share_permissions_and_override(client: TestClient) -> None:
             rev_g = ws_guest.receive_json()
             assert rev_h["allowed_sharer_ids"] == []
             assert rev_g["allowed_sharer_ids"] == []
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_whiteboard_permissions_and_state(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "WB Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+
+    g1 = client.post(f"/meetings/{code}/join", json={"display_name": "Viewer"}).json()
+    g1_token = g1["token"]
+
+    with client.websocket_connect(f"/ws/meetings/{code}?token={host_token}") as ws_host:
+        for _ in range(5):
+            _ = ws_host.receive_json()
+
+        with client.websocket_connect(f"/ws/meetings/{code}?token={g1_token}") as ws_guest:
+            for _ in range(5):
+                _ = ws_guest.receive_json()
+            _ = ws_host.receive_json()  # peer_reset
+            _ = ws_host.receive_json()  # participants_update
+
+            # 1. Non-host cannot open or draw on whiteboard
+            ws_guest.send_json({"type": "wb_open"})
+            assert ws_guest.receive_json()["type"] == "whiteboard_error"
+
+            ws_guest.send_json(
+                {
+                    "type": "wb_strokes",
+                    "strokes": [
+                        {
+                            "id": "s-bad",
+                            "tool": "pen",
+                            "color": "#ffffff",
+                            "width": 4,
+                            "points": [[0.1, 0.2]],
+                        }
+                    ],
+                }
+            )
+            assert ws_guest.receive_json()["type"] == "whiteboard_error"
+
+            # 2. Host opens whiteboard and sends batched stroke
+            ws_host.send_json({"type": "wb_open"})
+            assert ws_host.receive_json() == {"type": "wb_visibility", "open": True}
+            assert ws_guest.receive_json() == {"type": "wb_visibility", "open": True}
+
+            ws_host.send_json(
+                {
+                    "type": "wb_strokes",
+                    "strokes": [
+                        {
+                            "id": "s1",
+                            "tool": "pen",
+                            "color": "#38bdf8",
+                            "width": 4,
+                            "points": [[0.1, 0.1], [0.2, 0.2]],
+                        }
+                    ],
+                }
+            )
+            assert ws_host.receive_json()["type"] == "wb_strokes"
+            assert ws_guest.receive_json()["type"] == "wb_strokes"
+
+            # 3. Late joiner receives open whiteboard and strokes
+            g2 = client.post(f"/meetings/{code}/join", json={"display_name": "Late"}).json()
+            with client.websocket_connect(f"/ws/meetings/{code}?token={g2['token']}") as ws_late:
+                _ = ws_late.receive_json()  # ice_servers
+                _ = ws_late.receive_json()  # peer_reset
+                _ = ws_late.receive_json()  # participants_update
+                _ = ws_late.receive_json()  # share_state
+                wb_state = ws_late.receive_json()
+                assert wb_state["type"] == "whiteboard_state"
+                assert wb_state["open"] is True
+                assert len(wb_state["strokes"]) == 1
+                assert wb_state["strokes"][0]["id"] == "s1"
+
+            # 4. Undo removes stroke; end_meeting_for_all clears board state
+            ws_host.send_json({"type": "wb_undo"})
+            while True:
+                undo_h = ws_host.receive_json()
+                if undo_h.get("type") == "whiteboard_state":
+                    break
+            while True:
+                undo_g = ws_guest.receive_json()
+                if undo_g.get("type") == "whiteboard_state":
+                    break
+            assert undo_h["strokes"] == []
+            assert undo_g["strokes"] == []
+
+            assert (
+                client.post(f"/meetings/{code}/end", headers={"X-Room-Token": host_token}).status_code
+                == 200
+            )
+            from backend.ws import manager as ws_manager
+            assert ws_manager.get_whiteboard_state(code)["open"] is False
+            assert ws_manager.get_whiteboard_state(code)["strokes"] == []
 
     db = SessionLocal()
     try:

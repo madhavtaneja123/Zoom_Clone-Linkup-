@@ -1190,6 +1190,7 @@ async def end_meeting_for_all(
     db.commit()
 
     manager.clear_room_share(meeting.meeting_code)
+    manager.clear_room_whiteboard(meeting.meeting_code)
     await manager.broadcast(meeting.meeting_code, {"type": "meeting_ended"})
     refreshed = _load_meeting_or_404(db, meeting.meeting_code)
     return _to_meeting_out(refreshed)
@@ -1324,6 +1325,129 @@ async def _handle_share_ws_message(
         )
 
 
+MAX_WHITEBOARD_STROKES = 500
+MAX_POINTS_PER_STROKE = 2000
+MAX_STROKE_BATCH = 20
+
+
+def _sanitize_stroke(raw: object) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    stroke_id = raw.get("id")
+    if not isinstance(stroke_id, str) or not stroke_id or len(stroke_id) > 64:
+        return None
+    tool = raw.get("tool")
+    if tool not in ("pen", "eraser"):
+        return None
+    color = raw.get("color")
+    if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        color = "#ffffff"
+    try:
+        width = float(raw.get("width", 4))
+    except (TypeError, ValueError):
+        width = 4.0
+    width = max(1.0, min(32.0, width))
+
+    raw_points = raw.get("points")
+    if not isinstance(raw_points, list) or not raw_points:
+        return None
+    points: list[list[float]] = []
+    for pt in raw_points[:MAX_POINTS_PER_STROKE]:
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            continue
+        try:
+            x = max(0.0, min(1.0, float(pt[0])))
+            y = max(0.0, min(1.0, float(pt[1])))
+        except (TypeError, ValueError):
+            continue
+        points.append([round(x, 5), round(y, 5)])
+    if not points:
+        return None
+
+    return {
+        "id": stroke_id,
+        "tool": tool,
+        "color": color,
+        "width": width,
+        "points": points,
+    }
+
+
+async def _handle_whiteboard_ws_message(
+    meeting_code: str,
+    websocket: WebSocket,
+    participant_id: int,
+    token_role: str | None,
+    data: dict,
+) -> None:
+    """Process whiteboard messages; only host/acting co-host can mutate."""
+    if not _is_ws_host_or_acting_cohost(meeting_code, participant_id, token_role):
+        await websocket.send_json(
+            {
+                "type": "whiteboard_error",
+                "detail": "Only the host can use the whiteboard.",
+            }
+        )
+        return
+
+    msg_type = data.get("type")
+    state = manager.whiteboard_states.setdefault(
+        meeting_code, {"open": False, "strokes": []}
+    )
+
+    if msg_type in ("wb_open", "wb_close"):
+        state["open"] = msg_type == "wb_open"
+        await manager.broadcast(
+            meeting_code, {"type": "wb_visibility", "open": state["open"]}
+        )
+        return
+
+    if msg_type == "wb_strokes":
+        raw_strokes = data.get("strokes")
+        if not isinstance(raw_strokes, list):
+            return
+        sanitized_batch: list[dict] = []
+        strokes_list: list[dict] = state["strokes"]
+        by_id = {s["id"]: s for s in strokes_list}
+
+        for item in raw_strokes[:MAX_STROKE_BATCH]:
+            clean = _sanitize_stroke(item)
+            if not clean:
+                continue
+            existing = by_id.get(clean["id"])
+            if existing is not None:
+                remaining = MAX_POINTS_PER_STROKE - len(existing["points"])
+                if remaining > 0:
+                    existing["points"].extend(clean["points"][:remaining])
+            else:
+                strokes_list.append(clean)
+                by_id[clean["id"]] = clean
+            sanitized_batch.append(clean)
+
+        if len(strokes_list) > MAX_WHITEBOARD_STROKES:
+            state["strokes"] = strokes_list[-MAX_WHITEBOARD_STROKES:]
+
+        if sanitized_batch:
+            await manager.broadcast(
+                meeting_code, {"type": "wb_strokes", "strokes": sanitized_batch}
+            )
+        return
+
+    if msg_type == "wb_undo":
+        if state["strokes"]:
+            state["strokes"].pop()
+            await manager.broadcast(
+                meeting_code, manager.get_whiteboard_state(meeting_code)
+            )
+        return
+
+    if msg_type == "wb_clear":
+        state["strokes"] = []
+        await manager.broadcast(
+            meeting_code, manager.get_whiteboard_state(meeting_code)
+        )
+
+
 @app.websocket("/ws/meetings/{meeting_code}")
 async def meeting_websocket(
     websocket: WebSocket,
@@ -1379,6 +1503,7 @@ async def meeting_websocket(
     finally:
         db.close()
     await websocket.send_json(manager.get_share_state(normalized))
+    await websocket.send_json(manager.get_whiteboard_state(normalized))
 
     try:
         while True:
@@ -1407,6 +1532,16 @@ async def meeting_websocket(
                 "share_stop",
             ):
                 await _handle_share_ws_message(
+                    normalized, websocket, participant_id, token_role, data
+                )
+            elif msg_type in (
+                "wb_open",
+                "wb_close",
+                "wb_strokes",
+                "wb_undo",
+                "wb_clear",
+            ):
+                await _handle_whiteboard_ws_message(
                     normalized, websocket, participant_id, token_role, data
                 )
     except WebSocketDisconnect:

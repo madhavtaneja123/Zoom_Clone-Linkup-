@@ -8,6 +8,10 @@ import { CheckIcon, CopyIcon, UsersIcon } from "@/components/Icons";
 import { ServerWakeupBanner } from "@/components/ServerWakeupBanner";
 import { VideoTile } from "@/components/VideoTile";
 import {
+  WhiteboardPanel,
+  type WhiteboardStroke,
+} from "@/components/WhiteboardPanel";
+import {
   assignCohost,
   endMeetingForAll,
   getCurrentUser,
@@ -87,6 +91,10 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
   const [allowedSharerIds, setAllowedSharerIds] = useState<number[]>([]);
   const [pendingShareRequestIds, setPendingShareRequestIds] = useState<
     number[]
+  >([]);
+  const [whiteboardOpen, setWhiteboardOpen] = useState(false);
+  const [whiteboardStrokes, setWhiteboardStrokes] = useState<
+    WhiteboardStroke[]
   >([]);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [controlError, setControlError] = useState<string | null>(null);
@@ -266,6 +274,8 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
         setSharerId(null);
         setAllowedSharerIds([]);
         setPendingShareRequestIds([]);
+        setWhiteboardOpen(false);
+        setWhiteboardStrokes([]);
         stopLocalScreenShare(false);
       }
       if (event.code === 4003) {
@@ -290,6 +300,8 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
           sharer_id?: number | null;
           allowed_sharer_ids?: number[];
           pending_request_ids?: number[];
+          open?: boolean;
+          strokes?: WhiteboardStroke[];
           detail?: string;
           from_id?: number;
           signal?: { sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit };
@@ -319,6 +331,38 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
           }
         } else if (msg.type === "share_error") {
           stopLocalScreenShare(false);
+          if (msg.detail) setControlError(msg.detail);
+        } else if (msg.type === "whiteboard_state") {
+          setWhiteboardOpen(Boolean(msg.open));
+          setWhiteboardStrokes(
+            Array.isArray(msg.strokes) ? msg.strokes : []
+          );
+        } else if (
+          msg.type === "wb_visibility" &&
+          typeof msg.open === "boolean"
+        ) {
+          setWhiteboardOpen(msg.open);
+        } else if (msg.type === "wb_strokes" && Array.isArray(msg.strokes)) {
+          const incoming = msg.strokes;
+          setWhiteboardStrokes((prev) => {
+            const next = [...prev];
+            const indexById = new Map<string, number>();
+            next.forEach((s, idx) => indexById.set(s.id, idx));
+            for (const item of incoming) {
+              const idx = indexById.get(item.id);
+              if (idx !== undefined) {
+                next[idx] = {
+                  ...next[idx],
+                  points: [...next[idx].points, ...item.points],
+                };
+              } else {
+                indexById.set(item.id, next.length);
+                next.push(item);
+              }
+            }
+            return next;
+          });
+        } else if (msg.type === "whiteboard_error") {
           if (msg.detail) setControlError(msg.detail);
         } else if (msg.type === "participants_update" && msg.participants) {
           setParticipants(msg.participants);
@@ -391,6 +435,8 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
       setSharerId(null);
       setAllowedSharerIds([]);
       setPendingShareRequestIds([]);
+      setWhiteboardOpen(false);
+      setWhiteboardStrokes([]);
       stopLocalScreenShare(false);
       ws.close();
       if (wsRef.current === ws) wsRef.current = null;
@@ -987,6 +1033,19 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
               </div>
             )}
 
+            {whiteboardOpen && (
+              <WhiteboardPanel
+                strokes={whiteboardStrokes}
+                canEdit={hasHostControl}
+                onSendStrokes={(strokes) =>
+                  sendShareControl({ type: "wb_strokes", strokes })
+                }
+                onUndo={() => sendShareControl({ type: "wb_undo" })}
+                onClear={() => sendShareControl({ type: "wb_clear" })}
+                onClose={() => sendShareControl({ type: "wb_close" })}
+              />
+            )}
+
             {activeSharer && (
               <div className="overflow-hidden rounded-2xl border border-white/15 bg-black/80">
                 <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-2 text-xs">
@@ -1365,6 +1424,24 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
                 {selfShareRequested ? "Share Requested" : "Request to Share"}
               </button>
             ))}
+
+          {hasHostControl && (
+            <button
+              type="button"
+              onClick={() =>
+                sendShareControl({
+                  type: whiteboardOpen ? "wb_close" : "wb_open",
+                })
+              }
+              className={`rounded-full px-4 py-2 text-xs font-semibold transition-colors ${
+                whiteboardOpen
+                  ? "bg-brand-blue text-white hover:bg-brand-blue-hover"
+                  : "bg-white/15 text-white hover:bg-white/25"
+              }`}
+            >
+              {whiteboardOpen ? "Close Whiteboard" : "Whiteboard"}
+            </button>
+          )}
 
           {canEndForAll ? (
             <button

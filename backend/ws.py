@@ -9,6 +9,24 @@ class ConnectionManager:
     def __init__(self) -> None:
         self.rooms: dict[str, dict[WebSocket, int]] = {}
         self.share_states: dict[str, dict[str, Any]] = {}
+        self.whiteboard_states: dict[str, dict[str, Any]] = {}
+
+    def get_whiteboard_state(self, meeting_code: str) -> dict[str, Any]:
+        state = self.whiteboard_states.get(meeting_code)
+        if not state:
+            return {
+                "type": "whiteboard_state",
+                "open": False,
+                "strokes": [],
+            }
+        return {
+            "type": "whiteboard_state",
+            "open": bool(state["open"]),
+            "strokes": list(state["strokes"]),
+        }
+
+    def clear_room_whiteboard(self, meeting_code: str) -> None:
+        self.whiteboard_states.pop(meeting_code, None)
 
     def get_share_state(self, meeting_code: str) -> dict[str, Any]:
         state = self.share_states.get(meeting_code)
