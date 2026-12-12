@@ -1,0 +1,60 @@
+from typing import Any
+
+from fastapi import WebSocket
+
+
+class ConnectionManager:
+    """Manage active WebSocket connections grouped by 11-digit meeting_code."""
+
+    def __init__(self) -> None:
+        self.rooms: dict[str, dict[WebSocket, int]] = {}
+
+    async def connect(
+        self, meeting_code: str, websocket: WebSocket, participant_id: int
+    ) -> None:
+        await websocket.accept()
+        room = self.rooms.setdefault(meeting_code, {})
+        room[websocket] = participant_id
+
+    def disconnect(self, meeting_code: str, websocket: WebSocket) -> int | None:
+        room = self.rooms.get(meeting_code)
+        if not room:
+            return None
+        participant_id = room.pop(websocket, None)
+        if not room:
+            self.rooms.pop(meeting_code, None)
+        return participant_id
+
+    def has_active_connection(self, meeting_code: str, participant_id: int) -> bool:
+        room = self.rooms.get(meeting_code, {})
+        return participant_id in room.values()
+
+    async def close_participant(
+        self, meeting_code: str, participant_id: int, code: int = 4003
+    ) -> None:
+        room = self.rooms.get(meeting_code)
+        if not room:
+            return
+        targets = [ws for ws, pid in room.items() if pid == participant_id]
+        for ws in targets:
+            self.disconnect(meeting_code, ws)
+            try:
+                await ws.close(code=code)
+            except Exception:
+                pass
+
+    async def broadcast(self, meeting_code: str, message: dict[str, Any]) -> None:
+        room = self.rooms.get(meeting_code)
+        if not room:
+            return
+        dead_sockets: list[WebSocket] = []
+        for ws in list(room.keys()):
+            try:
+                await ws.send_json(message)
+            except Exception:
+                dead_sockets.append(ws)
+        for ws in dead_sockets:
+            self.disconnect(meeting_code, ws)
+
+
+manager = ConnectionManager()
