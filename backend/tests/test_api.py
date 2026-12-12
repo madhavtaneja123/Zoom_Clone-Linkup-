@@ -130,6 +130,75 @@ def test_create_instant_meeting(client: TestClient) -> None:
         db.close()
 
 
+def test_host_camera_controls_and_block(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Camera Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+
+    g1 = client.post(
+        f"/meetings/{code}/join",
+        json={"display_name": "Guest Cam", "mic_on": True, "video_on": True},
+    ).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+    assert g1["participant"]["is_video_on"] is True
+    assert g1["participant"]["can_video"] is True
+
+    # Guest cannot call host camera controls -> 403
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/video-off",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/video-permission",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+
+    # Host turns guest camera off (guest can still turn it back on when can_video=True)
+    off_resp = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video-off",
+        headers={"X-Room-Token": host_token},
+    )
+    assert off_resp.status_code == 200
+    assert off_resp.json()["is_video_on"] is False
+
+    on_again = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert on_again.status_code == 200
+    assert on_again.json()["is_video_on"] is True
+
+    # Host blocks guest camera -> turns off & blocks turning back on (403)
+    block_resp = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video-permission",
+        headers={"X-Room-Token": host_token},
+    )
+    assert block_resp.status_code == 200
+    assert block_resp.json()["can_video"] is False
+    assert block_resp.json()["is_video_on"] is False
+
+    blocked_attempt = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert blocked_attempt.status_code == 403
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
 def test_create_scheduled_meeting_and_validation(client: TestClient) -> None:
     # Reject empty title
     future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
@@ -275,6 +344,75 @@ def test_guest_join_validation_tokens_no_duplicate_and_ws(client: TestClient) ->
         db.close()
 
 
+def test_host_camera_controls_and_block(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Camera Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+
+    g1 = client.post(
+        f"/meetings/{code}/join",
+        json={"display_name": "Guest Cam", "mic_on": True, "video_on": True},
+    ).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+    assert g1["participant"]["is_video_on"] is True
+    assert g1["participant"]["can_video"] is True
+
+    # Guest cannot call host camera controls -> 403
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/video-off",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/video-permission",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+
+    # Host turns guest camera off (guest can still turn it back on when can_video=True)
+    off_resp = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video-off",
+        headers={"X-Room-Token": host_token},
+    )
+    assert off_resp.status_code == 200
+    assert off_resp.json()["is_video_on"] is False
+
+    on_again = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert on_again.status_code == 200
+    assert on_again.json()["is_video_on"] is True
+
+    # Host blocks guest camera -> turns off & blocks turning back on (403)
+    block_resp = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video-permission",
+        headers={"X-Room-Token": host_token},
+    )
+    assert block_resp.status_code == 200
+    assert block_resp.json()["can_video"] is False
+    assert block_resp.json()["is_video_on"] is False
+
+    blocked_attempt = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert blocked_attempt.status_code == 403
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
 def test_websocket_rejects_disallowed_origin(client: TestClient) -> None:
     from starlette.websockets import WebSocketDisconnect
 
@@ -288,6 +426,75 @@ def test_websocket_rejects_disallowed_origin(client: TestClient) -> None:
             headers={"origin": "https://evil.example.com"},
         ):
             pass
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_host_camera_controls_and_block(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Camera Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+
+    g1 = client.post(
+        f"/meetings/{code}/join",
+        json={"display_name": "Guest Cam", "mic_on": True, "video_on": True},
+    ).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+    assert g1["participant"]["is_video_on"] is True
+    assert g1["participant"]["can_video"] is True
+
+    # Guest cannot call host camera controls -> 403
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/video-off",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/video-permission",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+
+    # Host turns guest camera off (guest can still turn it back on when can_video=True)
+    off_resp = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video-off",
+        headers={"X-Room-Token": host_token},
+    )
+    assert off_resp.status_code == 200
+    assert off_resp.json()["is_video_on"] is False
+
+    on_again = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert on_again.status_code == 200
+    assert on_again.json()["is_video_on"] is True
+
+    # Host blocks guest camera -> turns off & blocks turning back on (403)
+    block_resp = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video-permission",
+        headers={"X-Room-Token": host_token},
+    )
+    assert block_resp.status_code == 200
+    assert block_resp.json()["can_video"] is False
+    assert block_resp.json()["is_video_on"] is False
+
+    blocked_attempt = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert blocked_attempt.status_code == 403
 
     db = SessionLocal()
     try:
@@ -400,6 +607,75 @@ def test_host_controls_cohost_handoff_and_remove_blocks_reconnect(client: TestCl
         db.close()
 
 
+def test_host_camera_controls_and_block(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Camera Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+
+    g1 = client.post(
+        f"/meetings/{code}/join",
+        json={"display_name": "Guest Cam", "mic_on": True, "video_on": True},
+    ).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+    assert g1["participant"]["is_video_on"] is True
+    assert g1["participant"]["can_video"] is True
+
+    # Guest cannot call host camera controls -> 403
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/video-off",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/video-permission",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+
+    # Host turns guest camera off (guest can still turn it back on when can_video=True)
+    off_resp = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video-off",
+        headers={"X-Room-Token": host_token},
+    )
+    assert off_resp.status_code == 200
+    assert off_resp.json()["is_video_on"] is False
+
+    on_again = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert on_again.status_code == 200
+    assert on_again.json()["is_video_on"] is True
+
+    # Host blocks guest camera -> turns off & blocks turning back on (403)
+    block_resp = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video-permission",
+        headers={"X-Room-Token": host_token},
+    )
+    assert block_resp.status_code == 200
+    assert block_resp.json()["can_video"] is False
+    assert block_resp.json()["is_video_on"] is False
+
+    blocked_attempt = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert blocked_attempt.status_code == 403
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
 def test_websocket_rejects_disallowed_origin(client: TestClient) -> None:
     from starlette.websockets import WebSocketDisconnect
 
@@ -413,6 +689,75 @@ def test_websocket_rejects_disallowed_origin(client: TestClient) -> None:
             headers={"origin": "https://evil.example.com"},
         ):
             pass
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_host_camera_controls_and_block(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Camera Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+
+    g1 = client.post(
+        f"/meetings/{code}/join",
+        json={"display_name": "Guest Cam", "mic_on": True, "video_on": True},
+    ).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+    assert g1["participant"]["is_video_on"] is True
+    assert g1["participant"]["can_video"] is True
+
+    # Guest cannot call host camera controls -> 403
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/video-off",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/video-permission",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+
+    # Host turns guest camera off (guest can still turn it back on when can_video=True)
+    off_resp = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video-off",
+        headers={"X-Room-Token": host_token},
+    )
+    assert off_resp.status_code == 200
+    assert off_resp.json()["is_video_on"] is False
+
+    on_again = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert on_again.status_code == 200
+    assert on_again.json()["is_video_on"] is True
+
+    # Host blocks guest camera -> turns off & blocks turning back on (403)
+    block_resp = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video-permission",
+        headers={"X-Room-Token": host_token},
+    )
+    assert block_resp.status_code == 200
+    assert block_resp.json()["can_video"] is False
+    assert block_resp.json()["is_video_on"] is False
+
+    blocked_attempt = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert blocked_attempt.status_code == 403
 
     db = SessionLocal()
     try:
@@ -552,6 +897,75 @@ def test_chat_controls_enforcement_persistence_and_ws(client: TestClient) -> Non
         db.close()
 
 
+def test_host_camera_controls_and_block(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Camera Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+
+    g1 = client.post(
+        f"/meetings/{code}/join",
+        json={"display_name": "Guest Cam", "mic_on": True, "video_on": True},
+    ).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+    assert g1["participant"]["is_video_on"] is True
+    assert g1["participant"]["can_video"] is True
+
+    # Guest cannot call host camera controls -> 403
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/video-off",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/video-permission",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+
+    # Host turns guest camera off (guest can still turn it back on when can_video=True)
+    off_resp = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video-off",
+        headers={"X-Room-Token": host_token},
+    )
+    assert off_resp.status_code == 200
+    assert off_resp.json()["is_video_on"] is False
+
+    on_again = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert on_again.status_code == 200
+    assert on_again.json()["is_video_on"] is True
+
+    # Host blocks guest camera -> turns off & blocks turning back on (403)
+    block_resp = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video-permission",
+        headers={"X-Room-Token": host_token},
+    )
+    assert block_resp.status_code == 200
+    assert block_resp.json()["can_video"] is False
+    assert block_resp.json()["is_video_on"] is False
+
+    blocked_attempt = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert blocked_attempt.status_code == 403
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
 def test_websocket_rejects_disallowed_origin(client: TestClient) -> None:
     from starlette.websockets import WebSocketDisconnect
 
@@ -565,6 +979,75 @@ def test_websocket_rejects_disallowed_origin(client: TestClient) -> None:
             headers={"origin": "https://evil.example.com"},
         ):
             pass
+
+    db = SessionLocal()
+    try:
+        m = db.scalar(select(Meeting).where(Meeting.meeting_code == code))
+        if m:
+            db.delete(m)
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_host_camera_controls_and_block(client: TestClient) -> None:
+    inst = client.post("/meetings/instant", json={"title": "Camera Room"}).json()
+    code = inst["meeting_code"]
+    host_token = inst["host_token"]
+
+    g1 = client.post(
+        f"/meetings/{code}/join",
+        json={"display_name": "Guest Cam", "mic_on": True, "video_on": True},
+    ).json()
+    g1_id, g1_token = g1["participant"]["id"], g1["token"]
+    assert g1["participant"]["is_video_on"] is True
+    assert g1["participant"]["can_video"] is True
+
+    # Guest cannot call host camera controls -> 403
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/video-off",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/meetings/{code}/participants/{g1_id}/video-permission",
+            headers={"X-Room-Token": g1_token},
+        ).status_code
+        == 403
+    )
+
+    # Host turns guest camera off (guest can still turn it back on when can_video=True)
+    off_resp = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video-off",
+        headers={"X-Room-Token": host_token},
+    )
+    assert off_resp.status_code == 200
+    assert off_resp.json()["is_video_on"] is False
+
+    on_again = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert on_again.status_code == 200
+    assert on_again.json()["is_video_on"] is True
+
+    # Host blocks guest camera -> turns off & blocks turning back on (403)
+    block_resp = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video-permission",
+        headers={"X-Room-Token": host_token},
+    )
+    assert block_resp.status_code == 200
+    assert block_resp.json()["can_video"] is False
+    assert block_resp.json()["is_video_on"] is False
+
+    blocked_attempt = client.post(
+        f"/meetings/{code}/participants/{g1_id}/video",
+        headers={"X-Room-Token": g1_token},
+    )
+    assert blocked_attempt.status_code == 403
 
     db = SessionLocal()
     try:

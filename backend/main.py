@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import secrets
@@ -57,6 +58,18 @@ async def lifespan(_app: FastAPI):
             conn.execute(
                 text(
                     "ALTER TABLE participants ADD COLUMN can_chat BOOLEAN NOT NULL DEFAULT 1"
+                )
+            )
+        if "is_video_on" not in p_cols:
+            conn.execute(
+                text(
+                    "ALTER TABLE participants ADD COLUMN is_video_on BOOLEAN NOT NULL DEFAULT 1"
+                )
+            )
+        if "can_video" not in p_cols:
+            conn.execute(
+                text(
+                    "ALTER TABLE participants ADD COLUMN can_video BOOLEAN NOT NULL DEFAULT 1"
                 )
             )
         m_cols = [
@@ -360,6 +373,7 @@ def create_instant_meeting(
         else None
     )
     mic_on = payload.mic_on if payload else True
+    video_on = payload.video_on if payload else True
 
     meeting = Meeting(
         meeting_code=_generate_unique_meeting_code(db),
@@ -382,6 +396,8 @@ def create_instant_meeting(
         display_name=current_user.name,
         role="host",
         is_muted=not mic_on,
+        is_video_on=video_on,
+        can_video=True,
         is_mock=False,
         joined_at=now,
     )
@@ -457,6 +473,7 @@ async def join_meeting_as_guest(
                         )
                     existing.display_name = payload.display_name
                     existing.is_muted = not payload.mic_on
+                    existing.is_video_on = payload.video_on and existing.can_video
                     existing.left_at = None
                     participant = existing
         except HTTPException:
@@ -471,6 +488,8 @@ async def join_meeting_as_guest(
             display_name=payload.display_name,
             role="participant",
             is_muted=not payload.mic_on,
+            is_video_on=payload.video_on,
+            can_video=True,
             is_mock=False,
             joined_at=datetime.now(timezone.utc),
         )
@@ -967,6 +986,146 @@ async def toggle_participant_chat(
     return ParticipantOut.model_validate(target)
 
 
+@app.post(
+    "/meetings/{meeting_code}/participants/{participant_id}/video",
+    response_model=ParticipantOut,
+)
+async def toggle_participant_video(
+    meeting_code: str,
+    participant_id: int,
+    x_room_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> ParticipantOut:
+    """Toggle camera on/off for a participant; enforces host-level can_video block."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+    if meeting.status == "ended":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot modify camera in an ended meeting.",
+        )
+
+    is_acting_host = False
+    if x_room_token:
+        try:
+            claims = verify_room_token(x_room_token)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
+            ) from exc
+        if claims.get("meeting_code") != meeting.meeting_code:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Token does not match this meeting.",
+            )
+        actor = db.get(Participant, claims.get("participant_id"))
+        if actor is None or actor.is_removed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You were removed from this meeting.",
+            )
+        acting_host = _acting_host_participant(meeting)
+        is_acting_host = acting_host is not None and acting_host.id == actor.id
+
+    target = db.get(Participant, participant_id)
+    if (
+        target is None
+        or target.meeting_id != meeting.id
+        or target.is_removed
+        or target.left_at is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active participant not found in this meeting.",
+        )
+
+    if not target.is_video_on and not target.can_video and not is_acting_host:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your camera has been blocked by the host.",
+        )
+
+    target.is_video_on = not target.is_video_on
+    db.commit()
+    db.refresh(target)
+    await _broadcast_participants(db, meeting.meeting_code)
+    return ParticipantOut.model_validate(target)
+
+
+@app.post(
+    "/meetings/{meeting_code}/participants/{participant_id}/video-off",
+    response_model=ParticipantOut,
+)
+async def host_turn_camera_off(
+    meeting_code: str,
+    participant_id: int,
+    x_room_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ParticipantOut:
+    """Host-only: turn off a participant's camera."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+    _authorize_host_action(db, meeting, x_room_token, current_user)
+
+    target = db.get(Participant, participant_id)
+    if (
+        target is None
+        or target.meeting_id != meeting.id
+        or target.is_removed
+        or target.left_at is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active participant not found in this meeting.",
+        )
+
+    target.is_video_on = False
+    db.commit()
+    db.refresh(target)
+    await _broadcast_participants(db, meeting.meeting_code)
+    return ParticipantOut.model_validate(target)
+
+
+@app.post(
+    "/meetings/{meeting_code}/participants/{participant_id}/video-permission",
+    response_model=ParticipantOut,
+)
+async def toggle_participant_video_permission(
+    meeting_code: str,
+    participant_id: int,
+    x_room_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ParticipantOut:
+    """Host-only: block or allow a participant from turning on their camera."""
+    meeting = _load_meeting_or_404(db, meeting_code)
+    _authorize_host_action(db, meeting, x_room_token, current_user)
+
+    target = db.get(Participant, participant_id)
+    if (
+        target is None
+        or target.meeting_id != meeting.id
+        or target.is_removed
+        or target.left_at is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active participant not found in this meeting.",
+        )
+    if target.role == "host" and target.user_id == meeting.host_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot block camera for the meeting host.",
+        )
+
+    target.can_video = not target.can_video
+    if not target.can_video:
+        target.is_video_on = False
+    db.commit()
+    db.refresh(target)
+    await _broadcast_participants(db, meeting.meeting_code)
+    return ParticipantOut.model_validate(target)
+
+
 @app.post("/meetings/{meeting_code}/end", response_model=MeetingOut)
 async def end_meeting_for_all(
     meeting_code: str,
@@ -1048,7 +1207,21 @@ async def meeting_websocket(
 
     try:
         while True:
-            await websocket.receive_text()
+            raw = await websocket.receive_text()
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                continue
+            if data.get("type") == "rtc_signal" and data.get("target_id") is not None:
+                await manager.send_to_participant(
+                    normalized,
+                    int(data["target_id"]),
+                    {
+                        "type": "rtc_signal",
+                        "from_id": participant_id,
+                        "signal": data.get("signal"),
+                    },
+                )
     except WebSocketDisconnect:
         manager.disconnect(normalized, websocket)
         if not manager.has_active_connection(normalized, participant_id):

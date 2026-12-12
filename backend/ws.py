@@ -56,5 +56,18 @@ class ConnectionManager:
         for ws in dead_sockets:
             self.disconnect(meeting_code, ws)
 
+    async def send_to_participant(
+        self, meeting_code: str, participant_id: int, message: dict[str, Any]
+    ) -> None:
+        room = self.rooms.get(meeting_code)
+        if not room:
+            return
+        targets = [ws for ws, pid in room.items() if pid == participant_id]
+        for ws in targets:
+            try:
+                await ws.send_json(message)
+            except Exception:
+                self.disconnect(meeting_code, ws)
+
 
 manager = ConnectionManager()

@@ -7,11 +7,13 @@ class InstantMeetingCreate(BaseModel):
     description: str | None = Field(default=None, max_length=2000)
     duration_minutes: int = Field(default=60, ge=5, le=480)
     mic_on: bool = True
+    video_on: bool = True
 
 
 class JoinMeetingRequest(BaseModel):
     display_name: str = Field(..., max_length=120)
     mic_on: bool = True
+    video_on: bool = True
 
     @field_validator("display_name")
     @classmethod
@@ -68,6 +70,8 @@ class ParticipantOut(BaseModel):
     display_name: str
     role: str
     is_muted: bool
+    is_video_on: bool = True
+    can_video: bool = True
     is_mock: bool
     is_removed: bool = False
     can_chat: bool = True

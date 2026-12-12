@@ -64,6 +64,8 @@ class Participant(Base):
     display_name: Mapped[str] = mapped_column(String(120), nullable=False)
     role: Mapped[str] = mapped_column(String(20), nullable=False, default="participant")
     is_muted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_video_on: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    can_video: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     is_mock: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_removed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     can_chat: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
