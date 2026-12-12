@@ -1,0 +1,71 @@
+@import "tailwindcss";
+
+:root {
+  --color-brand-blue: #0B5CFF;
+  --color-brand-blue-hover: #094EDB;
+  --color-brand-orange: #FF742E;
+  --color-brand-orange-hover: #E86320;
+  --color-surface-page: #F7F9FA;
+  --color-surface-card: #FFFFFF;
+  --color-surface-meeting: #1A1A1A;
+  --color-text-primary: #232333;
+  --color-text-secondary: #6E7191;
+  --color-border-default: #E4E4ED;
+}
+
+@theme inline {
+  --color-brand-blue: var(--color-brand-blue);
+  --color-brand-blue-hover: var(--color-brand-blue-hover);
+  --color-brand-orange: var(--color-brand-orange);
+  --color-brand-orange-hover: var(--color-brand-orange-hover);
+  --color-surface-page: var(--color-surface-page);
+  --color-surface-card: var(--color-surface-card);
+  --color-surface-meeting: var(--color-surface-meeting);
+  --color-text-primary: var(--color-text-primary);
+  --color-text-secondary: var(--color-text-secondary);
+  --color-border-default: var(--color-border-default);
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+body {
+  background-color: var(--color-surface-page);
+  color: var(--color-text-primary);
+  font-family: var(--font-sans);
+}
+
+@keyframes eq-bounce {
+  0%, 100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+@keyframes cursor-glide {
+  0%, 100% {
+    transform: translate(0px, 0px);
+  }
+  50% {
+    transform: translate(14px, -6px);
+  }
+}
+
+.animate-eq-1 {
+  animation: eq-bounce 0.9s ease-in-out infinite;
+  transform-origin: bottom;
+}
+
+.animate-eq-2 {
+  animation: eq-bounce 0.7s ease-in-out 0.2s infinite;
+  transform-origin: bottom;
+}
+
+.animate-eq-3 {
+  animation: eq-bounce 1.1s ease-in-out 0.4s infinite;
+  transform-origin: bottom;
+}
+
+.animate-cursor-glide {
+  animation: cursor-glide 2.8s ease-in-out infinite;
+}
