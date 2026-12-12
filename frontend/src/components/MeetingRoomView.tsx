@@ -393,6 +393,21 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
         audio: micOn,
         video: videoOn ? { facingMode: "user" } : false,
       })
+      .catch((err) => {
+        if (micOn && videoOn) {
+          return navigator.mediaDevices
+            .getUserMedia({ audio: true, video: false })
+            .then((audioOnlyStream) => {
+              if (!cancelled) {
+                setMediaError(
+                  "Camera unavailable; joined with microphone audio only."
+                );
+              }
+              return audioOnlyStream;
+            });
+        }
+        throw err;
+      })
       .then((stream) => {
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
@@ -401,7 +416,9 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
         stopAllTracks();
         streamRef.current = stream;
         setLocalStream(stream);
-        setMediaError(null);
+        if (stream.getVideoTracks().length > 0 || !videoOn) {
+          setMediaError(null);
+        }
       })
       .catch(() => {
         if (cancelled) return;
