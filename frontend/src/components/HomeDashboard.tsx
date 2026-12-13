@@ -7,12 +7,14 @@ import { HeroBanner } from "@/components/HeroBanner";
 import { ServerWakeupBanner } from "@/components/ServerWakeupBanner";
 import { WhyLinkupSection } from "@/components/WhyLinkupSection";
 import {
+  ApiError,
   getCurrentUser,
   getLiveMeetings,
   getUpcomingMeetings,
   type Meeting,
   type User,
 } from "@/lib/api";
+import { getAuthSession } from "@/lib/auth";
 
 export function HomeDashboard() {
   const [user, setUser] = useState<User | null>(null);
@@ -22,12 +24,22 @@ export function HomeDashboard() {
   const [error, setError] = useState<string | null>(null);
 
   const fetchAll = useCallback(async () => {
-    const [me, live, upcoming] = await Promise.all([
-      getCurrentUser(),
-      getLiveMeetings(),
-      getUpcomingMeetings(),
-    ]);
-    return { me, live, upcoming };
+    if (!getAuthSession()) {
+      return { me: null, live: [] as Meeting[], upcoming: [] as Meeting[] };
+    }
+    try {
+      const [me, live, upcoming] = await Promise.all([
+        getCurrentUser(),
+        getLiveMeetings(),
+        getUpcomingMeetings(),
+      ]);
+      return { me, live, upcoming };
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        return { me: null, live: [] as Meeting[], upcoming: [] as Meeting[] };
+      }
+      throw err;
+    }
   }, []);
 
   const handleRetry = useCallback(async () => {
@@ -114,7 +126,9 @@ export function HomeDashboard() {
             <p className="mt-0.5 text-sm text-text-secondary">
               {loading
                 ? "Checking your active and upcoming sessions..."
-                : `${liveMeetings.length} live now · ${upcomingMeetings.length} upcoming scheduled`}
+                : user
+                  ? `${liveMeetings.length} live now · ${upcomingMeetings.length} upcoming scheduled`
+                  : "Sign in to view your hosted and joined meetings."}
             </p>
           </div>
 

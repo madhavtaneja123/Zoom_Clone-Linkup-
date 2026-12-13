@@ -1,5 +1,6 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import {
   CalendarIcon,
@@ -11,6 +12,7 @@ import { JoinModal } from "@/components/JoinModal";
 import { NewMeetingModal } from "@/components/NewMeetingModal";
 import { ScheduleModal } from "@/components/ScheduleModal";
 import { type Meeting, type User } from "@/lib/api";
+import { getAuthSession } from "@/lib/auth";
 import { formatDateTime, formatMeetingCode } from "@/lib/format";
 
 interface HeroBannerProps {
@@ -28,10 +30,19 @@ export function HeroBanner({
   nextUpcoming,
   onMeetingCreated,
 }: HeroBannerProps) {
+  const router = useRouter();
   const [now, setNow] = useState<Date | null>(null);
   const [newMeetingOpen, setNewMeetingOpen] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [joinOpen, setJoinOpen] = useState(false);
+
+  const requireAuthThen = (action: () => void) => {
+    if (!user && !getAuthSession()) {
+      router.push("/login?next=%2F");
+      return;
+    }
+    action();
+  };
 
   useEffect(() => {
     const initial = setTimeout(() => setNow(new Date()), 0);
@@ -103,7 +114,7 @@ export function HeroBanner({
             <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
               <button
                 type="button"
-                onClick={() => setNewMeetingOpen(true)}
+                onClick={() => requireAuthThen(() => setNewMeetingOpen(true))}
                 className="inline-flex items-center gap-2 rounded-full bg-brand-orange px-5 py-2.5 text-sm font-semibold text-white shadow-md transition-transform duration-150 hover:scale-[1.02] hover:bg-brand-orange-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
               >
                 <VideoCameraIcon className="h-4 w-4" />
@@ -112,7 +123,7 @@ export function HeroBanner({
 
               <button
                 type="button"
-                onClick={() => setJoinOpen(true)}
+                onClick={() => requireAuthThen(() => setJoinOpen(true))}
                 className="inline-flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-sm font-semibold text-brand-blue shadow-md transition-transform duration-150 hover:scale-[1.02] hover:bg-white/95 focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
               >
                 <PlusSquareIcon className="h-4 w-4" />
@@ -121,7 +132,7 @@ export function HeroBanner({
 
               <button
                 type="button"
-                onClick={() => setScheduleOpen(true)}
+                onClick={() => requireAuthThen(() => setScheduleOpen(true))}
                 className="inline-flex items-center gap-2 rounded-full border border-white/30 bg-white/10 px-5 py-2.5 text-sm font-semibold text-white backdrop-blur-xs transition-colors hover:bg-white/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
               >
                 <CalendarIcon className="h-4 w-4" />
@@ -193,35 +204,33 @@ export function HeroBanner({
               <div>
                 <div className="flex items-center justify-between">
                   <span className="text-sm font-semibold">Team Chat</span>
-                  <span className="rounded-full bg-white/15 px-2 py-0.5 text-[10px] font-medium text-white/75">
-                    Soon
+                  <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                    Active
                   </span>
                 </div>
                 <p className="mt-2 text-xs text-white/75">
-                  Persistent channels, threads, and file sharing before &amp;
-                  after calls.
+                  Real-time in-meeting chat with host moderation controls.
                 </p>
               </div>
               <div className="mt-4 rounded-xl border border-white/10 bg-black/20 p-3 text-xs text-white/70">
-                #design-sync · 3 unread
+                WebSocket · Persisted per room
               </div>
             </div>
 
             <div className="flex flex-col justify-between rounded-2xl border border-white/15 bg-white/10 p-4 backdrop-blur-xs">
               <div>
                 <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold">Recordings</span>
-                  <span className="rounded-full bg-white/15 px-2 py-0.5 text-[10px] font-medium text-white/75">
-                    Soon
+                  <span className="text-sm font-semibold">Collaborate</span>
+                  <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                    Active
                   </span>
                 </div>
                 <p className="mt-2 text-xs text-white/75">
-                  Cloud &amp; local meeting recordings with instant shareable
-                  playback.
+                  Host-controlled screen sharing and shared room whiteboard.
                 </p>
               </div>
               <div className="mt-4 rounded-xl border border-white/10 bg-black/20 p-3 text-xs text-white/70">
-                1080p MP4 · Auto-saved
+                Screen Share · Whiteboard
               </div>
             </div>
           </div>

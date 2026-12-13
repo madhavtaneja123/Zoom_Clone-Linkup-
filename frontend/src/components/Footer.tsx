@@ -5,82 +5,62 @@ const FOOTER_COLUMNS = [
     heading: "Products",
     links: [
       { label: "Meetings", href: "/meetings" },
-      { label: "Schedule", href: "/meetings" },
+      { label: "Whiteboard", href: "/meetings" },
+      { label: "Scheduler", href: "/meetings" },
     ],
   },
   {
     heading: "About",
     links: [
       { label: "About LINKUP", href: "/about" },
-      { label: "What Makes Us Different", href: "/#about" },
+      { label: "Features", href: "/#features" },
     ],
   },
   {
-    heading: "Support & Contact",
+    heading: "Account",
+    links: [
+      { label: "Sign In", href: "/login" },
+      { label: "Sign Up Free", href: "/signup" },
+      { label: "My Meetings", href: "/meetings" },
+    ],
+  },
+  {
+    heading: "Support",
     links: [
       { label: "Contact Us", href: "/contact" },
-      { label: "Help Center", href: "#help" },
+      { label: "Support", href: "/contact" },
     ],
   },
 ] as const;
 
 export function Footer() {
   return (
-    <footer className="bg-[#050B24] text-white">
-      <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
-        <div className="grid grid-cols-1 gap-8 md:grid-cols-12">
-          {/* Brand */}
-          <div className="space-y-3 md:col-span-4">
-            <Link
-              href="/"
-              className="inline-flex items-center gap-2.5 focus:outline-none"
-            >
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-blue text-white">
-                <svg
-                  width="18"
-                  height="18"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <rect
-                    x="2.5"
-                    y="6"
-                    width="13"
-                    height="12"
-                    rx="2.5"
-                    fill="currentColor"
-                  />
-                  <path
-                    d="M17 10.2L21.2 7.5C21.6 7.25 22 7.53 22 8V16C22 16.47 21.6 16.75 21.2 16.5L17 13.8V10.2Z"
-                    fill="currentColor"
-                  />
-                </svg>
-              </span>
-              <span className="text-lg font-bold tracking-tight text-white">
-                LINKUP
+    <footer className="bg-[#00053D] text-white">
+      <div className="mx-auto max-w-7xl px-4 py-5 sm:px-6 lg:px-8">
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-12">
+          <div className="md:col-span-3">
+            <Link href="/" className="inline-block focus:outline-none">
+              <span className="text-xl font-extrabold tracking-tight lowercase text-white">
+                linkup
               </span>
             </Link>
-
-            <p className="max-w-xs text-xs leading-relaxed text-white/65">
-              Modern video conferencing, scheduling, recording, and team
-              collaboration built for speed and clarity.
+            <p className="mt-1 text-[11px] leading-snug text-white/65">
+              HD video meetings &amp; collaboration in your browser.
             </p>
           </div>
 
-          {/* Navigation Columns */}
-          <div className="grid grid-cols-2 gap-6 sm:grid-cols-3 md:col-span-8">
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 md:col-span-9">
             {FOOTER_COLUMNS.map((col) => (
               <div key={col.heading}>
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-white/90">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-white/90">
                   {col.heading}
                 </h3>
-                <ul className="mt-2.5 space-y-2">
+                <ul className="mt-1.5 space-y-1">
                   {col.links.map((item) => (
                     <li key={item.label}>
                       <Link
                         href={item.href}
-                        className="text-xs text-white/65 transition-colors hover:text-white"
+                        className="text-xs text-white/70 transition-colors hover:text-white"
                       >
                         {item.label}
                       </Link>
@@ -92,11 +72,9 @@ export function Footer() {
           </div>
         </div>
 
-        {/* Bottom Copyright Bar */}
-        <div className="mt-7 border-t border-white/10 pt-4 text-xs text-white/60">
-          <p>
-            &copy; 2026 LINKUP Video Communications, Inc. All rights reserved.
-          </p>
+        <div className="mt-4 flex flex-col justify-between gap-2 border-t border-white/10 pt-3 text-[11px] text-white/60 sm:flex-row sm:items-center">
+          <p>&copy; 2026 LINKUP Video Communications.</p>
+          <p>Next.js · FastAPI · WebRTC</p>
         </div>
       </div>
     </footer>

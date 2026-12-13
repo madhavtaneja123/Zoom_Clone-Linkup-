@@ -104,7 +104,7 @@ export function ChatPanel({
                 </span>
               </div>
               <p className="mt-1 text-xs leading-relaxed text-white/85 break-words">
-                {msg.content}
+                {msg.body}
               </p>
             </div>
           ))

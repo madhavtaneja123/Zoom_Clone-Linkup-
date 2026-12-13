@@ -1,34 +1,44 @@
+import { clearAuthSession, getValidAccessToken } from "@/lib/auth";
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 export interface User {
-  id: number;
+  id: string;
   name: string;
   email: string;
-  avatar_url: string | null;
   created_at: string;
 }
 
 export interface Participant {
   id: number;
-  meeting_id: number;
-  user_id: number | null;
+  meeting_id: string;
+  user_id: string;
   display_name: string;
-  role: "host" | "cohost" | "participant" | string;
+  role: "cohost" | "participant" | string;
+  is_host?: boolean;
   is_muted: boolean;
   is_video_on?: boolean;
   can_video?: boolean;
-  is_mock: boolean;
+  is_mock?: boolean;
   is_removed?: boolean;
   can_chat?: boolean;
   joined_at: string;
   left_at: string | null;
+  removed_at?: string | null;
 }
 
 export interface Meeting {
-  id: number;
+  id: string;
   meeting_code: string;
-  host_id: number;
+  host_id: string;
   title: string;
   description: string | null;
-  type: "instant" | "scheduled" | string;
   status: "scheduled" | "live" | "ended" | string;
   scheduled_start: string | null;
   duration_minutes: number;
@@ -42,11 +52,11 @@ export interface Meeting {
 
 export interface ChatMessage {
   id: number;
-  meeting_id: number;
-  participant_id: number | null;
+  meeting_id: string;
+  participant_id: number;
   sender_name: string;
   sender_role: string;
-  content: string;
+  body: string;
   created_at: string;
 }
 
@@ -89,16 +99,25 @@ export function getMeetingWsUrl(code: string, token: string): string {
 }
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const accessToken = await getValidAccessToken();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+  };
+  if (init?.headers) {
+    Object.assign(headers, init.headers);
+  }
+
   const response = await fetch(`${API_BASE_URL}${path}`, {
     cache: "no-store",
     ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...init?.headers,
-    },
+    headers,
   });
 
   if (!response.ok) {
+    if (response.status === 401 && accessToken) {
+      clearAuthSession();
+    }
     let detail = `Request failed (${response.status})`;
     try {
       const body = (await response.json()) as {
@@ -112,14 +131,14 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Ignore JSON parse errors on non-JSON responses
     }
-    throw new Error(detail);
+    throw new ApiError(detail, response.status);
   }
 
   return response.json() as Promise<T>;
 }
 
 export function getCurrentUser(): Promise<User> {
-  return fetchJson<User>("/me");
+  return fetchJson<User>("/auth/me");
 }
 
 export function getLiveMeetings(): Promise<Meeting[]> {
@@ -156,7 +175,7 @@ export function endMeetingForAll(code: string, token?: string): Promise<Meeting>
 
 export function joinMeetingAsGuest(
   code: string,
-  displayName: string,
+  _displayName: string,
   micOn: boolean,
   videoOn: boolean,
   existingToken?: string
@@ -165,7 +184,6 @@ export function joinMeetingAsGuest(
     method: "POST",
     headers: existingToken ? { "X-Room-Token": existingToken } : undefined,
     body: JSON.stringify({
-      display_name: displayName,
       mic_on: micOn,
       video_on: videoOn,
     }),
@@ -259,7 +277,7 @@ export function assignCohost(
 
 export function sendChatMessage(
   code: string,
-  content: string,
+  body: string,
   token: string
 ): Promise<ChatMessage> {
   return fetchJson<ChatMessage>(
@@ -267,7 +285,7 @@ export function sendChatMessage(
     {
       method: "POST",
       headers: { "X-Room-Token": token },
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ body }),
     }
   );
 }

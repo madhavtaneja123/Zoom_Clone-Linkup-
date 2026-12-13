@@ -1,208 +1,116 @@
+import os
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from backend.deps import DEMO_USER_EMAIL
-from backend.models import Meeting, Participant, User
+from backend.auth import hash_password
+from backend.database import Base, SessionLocal, engine
+from backend.models import ChatMessage, Meeting, Participant, User
 
 
-def _upsert_meeting(
-    db: Session,
-    *,
-    meeting_code: str,
-    host_id: int,
-    title: str,
-    description: str,
-    meeting_type: str,
-    status: str,
-    scheduled_start: datetime | None,
-    duration_minutes: int,
-    started_at: datetime | None,
-    ended_at: datetime | None,
-) -> Meeting:
-    """Create or refresh a seeded meeting by its unique 11-digit meeting_code."""
-    meeting = db.scalar(select(Meeting).where(Meeting.meeting_code == meeting_code))
-    if meeting is None:
-        meeting = Meeting(
-            meeting_code=meeting_code,
-            host_id=host_id,
-            title=title,
-            description=description,
-            type=meeting_type,
-            status=status,
-            scheduled_start=scheduled_start,
-            duration_minutes=duration_minutes,
-            started_at=started_at,
-            ended_at=ended_at,
-        )
-        db.add(meeting)
-        db.flush()
-    else:
-        meeting.host_id = host_id
-        meeting.title = title
-        meeting.description = description
-        meeting.type = meeting_type
-        meeting.status = status
-        meeting.scheduled_start = scheduled_start
-        meeting.duration_minutes = duration_minutes
-        meeting.started_at = started_at
-        meeting.ended_at = ended_at
-    return meeting
+def seed_sample_data(db: Session) -> bool:
+    """Idempotently seed 3 users, meetings, participants, and chat on an empty database."""
+    user_count = db.scalar(select(func.count(User.id))) or 0
+    if user_count > 0:
+        return False
 
+    seed_password = os.environ.get("SEED_PASSWORD", "").strip()
+    if not seed_password:
+        raise RuntimeError("SEED_PASSWORD must be set when SEED_DATA=true.")
 
-def seed_mock_data(db: Session) -> None:
-    """Idempotently seed demo user, live test meeting, upcoming, and recent meetings."""
+    pw_hash = hash_password(seed_password)
     now = datetime.now(timezone.utc)
 
-    # 1. Demo user
-    demo_user = db.scalar(select(User).where(User.email == DEMO_USER_EMAIL))
-    if demo_user is None:
-        demo_user = User(
-            name="Alex Rivera",
-            email=DEMO_USER_EMAIL,
-            password_hash=None,
-            avatar_url=None,
-        )
-        db.add(demo_user)
-        db.flush()
+    alice = User(name="Alice Rivera", email="alice@linkup.local", password_hash=pw_hash)
+    bob = User(name="Bob Chen", email="bob@linkup.local", password_hash=pw_hash)
+    clara = User(name="Clara Patel", email="clara@linkup.local", password_hash=pw_hash)
+    db.add_all([alice, bob, clara])
+    db.flush()
 
-    # 2. Live test meeting (ID: 111 1111 1111) — reset on every restart
-    live_meeting = _upsert_meeting(
-        db,
-        meeting_code="11111111111",
-        host_id=demo_user.id,
-        title="Product Design Sync (Test Room)",
-        description="Live test meeting room with mock participants.",
-        meeting_type="instant",
+    live_meeting = Meeting(
+        code="11111111111",
+        host_id=alice.id,
+        title="Product Design Sync",
+        description="Weekly design review and Q2 roadmap.",
         status="live",
-        scheduled_start=None,
         duration_minutes=60,
-        started_at=now - timedelta(minutes=12),
-        ended_at=None,
+        started_at=now - timedelta(minutes=15),
     )
+    upcoming_meeting = Meeting(
+        code="22222222222",
+        host_id=bob.id,
+        title="Backend Architecture Review",
+        description="WebRTC TURN and SQLite WAL walkthrough.",
+        status="scheduled",
+        scheduled_start=now + timedelta(hours=3),
+        duration_minutes=45,
+    )
+    ended_meeting = Meeting(
+        code="33333333333",
+        host_id=alice.id,
+        title="Sprint Retrospective",
+        description="Completed sprint recap.",
+        status="ended",
+        started_at=now - timedelta(days=1, hours=1),
+        ended_at=now - timedelta(days=1),
+        duration_minutes=60,
+    )
+    db.add_all([live_meeting, upcoming_meeting, ended_meeting])
+    db.flush()
 
-    # Reset participants for the live test meeting to exactly 3 mock participants (1 muted)
-    db.execute(delete(Participant).where(Participant.meeting_id == live_meeting.id))
-    mock_participants = [
-        Participant(
-            meeting_id=live_meeting.id,
-            user_id=None,
-            display_name="Maya Lin",
-            role="participant",
-            is_muted=False,
-            is_mock=True,
-            joined_at=now - timedelta(minutes=10),
-        ),
-        Participant(
-            meeting_id=live_meeting.id,
-            user_id=None,
-            display_name="Jordan Patel",
-            role="participant",
-            is_muted=True,
-            is_mock=True,
-            joined_at=now - timedelta(minutes=8),
-        ),
-        Participant(
-            meeting_id=live_meeting.id,
-            user_id=None,
-            display_name="Samira Khan",
-            role="participant",
-            is_muted=False,
-            is_mock=True,
-            joined_at=now - timedelta(minutes=5),
-        ),
-    ]
-    db.add_all(mock_participants)
+    p_alice = Participant(
+        meeting_id=live_meeting.id,
+        user_id=alice.id,
+        role="participant",
+        is_muted=False,
+        is_video_on=True,
+        joined_at=now - timedelta(minutes=15),
+    )
+    p_bob = Participant(
+        meeting_id=live_meeting.id,
+        user_id=bob.id,
+        role="cohost",
+        is_muted=False,
+        is_video_on=True,
+        joined_at=now - timedelta(minutes=12),
+    )
+    p_clara = Participant(
+        meeting_id=live_meeting.id,
+        user_id=clara.id,
+        role="participant",
+        is_muted=True,
+        is_video_on=False,
+        joined_at=now - timedelta(minutes=10),
+    )
+    db.add_all([p_alice, p_bob, p_clara])
+    db.flush()
 
-    # 3. Three upcoming meetings (refresh dates relative to now)
-    upcoming_specs = [
-        (
-            "20481930411",
-            "Engineering Sprint Planning",
-            "Q2 roadmap prioritization and backlog grooming.",
-            now + timedelta(hours=2),
-            45,
-        ),
-        (
-            "31850294722",
-            "Client Onboarding Walkthrough",
-            "Live product demo and Q&A with Acme Corp.",
-            now + timedelta(days=1, hours=3),
-            60,
-        ),
-        (
-            "49271038533",
-            "Weekly Architecture Review",
-            "Reviewing WebRTC signaling and latency metrics.",
-            now + timedelta(days=2, hours=5),
-            30,
-        ),
-    ]
-    for code, title, desc, start_at, duration in upcoming_specs:
-        _upsert_meeting(
-            db,
-            meeting_code=code,
-            host_id=demo_user.id,
-            title=title,
-            description=desc,
-            meeting_type="scheduled",
-            status="scheduled",
-            scheduled_start=start_at,
-            duration_minutes=duration,
-            started_at=None,
-            ended_at=None,
-        )
-
-    # 4. Four ended (recent) meetings (refresh dates relative to now)
-    recent_specs = [
-        (
-            "51029384744",
-            "Morning Standup",
-            "Daily team check-in and blockers.",
-            "scheduled",
-            now - timedelta(hours=3),
-            15,
-        ),
-        (
-            "62938475655",
-            "UX Critique: Meeting Controls",
-            "Feedback on toolbar layout and accessibility.",
-            "scheduled",
-            now - timedelta(days=1, hours=2),
-            45,
-        ),
-        (
-            "73849506166",
-            "Quick 1:1 with Priya",
-            "Career growth and sprint goals.",
-            "instant",
-            now - timedelta(days=2, hours=4),
-            30,
-        ),
-        (
-            "84750617277",
-            "All-Hands Town Hall",
-            "Monthly company updates and team highlights.",
-            "scheduled",
-            now - timedelta(days=4, hours=1),
-            60,
-        ),
-    ]
-    for code, title, desc, m_type, ended_at, duration in recent_specs:
-        started_at = ended_at - timedelta(minutes=duration)
-        _upsert_meeting(
-            db,
-            meeting_code=code,
-            host_id=demo_user.id,
-            title=title,
-            description=desc,
-            meeting_type=m_type,
-            status="ended",
-            scheduled_start=started_at if m_type == "scheduled" else None,
-            duration_minutes=duration,
-            started_at=started_at,
-            ended_at=ended_at,
-        )
-
+    db.add_all(
+        [
+            ChatMessage(
+                meeting_id=live_meeting.id,
+                participant_id=p_alice.id,
+                body="Welcome everyone! Starting in 1 minute.",
+                created_at=now - timedelta(minutes=14),
+            ),
+            ChatMessage(
+                meeting_id=live_meeting.id,
+                participant_id=p_bob.id,
+                body="Sounds good, ready on my end.",
+                created_at=now - timedelta(minutes=11),
+            ),
+        ]
+    )
     db.commit()
+    return True
+
+
+if __name__ == "__main__":
+    Base.metadata.create_all(bind=engine)
+    session = SessionLocal()
+    try:
+        seeded = seed_sample_data(session)
+        print("Seeded sample data." if seeded else "Database not empty; skipped seed.")
+    finally:
+        session.close()

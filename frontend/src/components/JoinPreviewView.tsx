@@ -5,10 +5,13 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ServerWakeupBanner } from "@/components/ServerWakeupBanner";
 import {
+  ApiError,
+  getCurrentUser,
   getMeetingDetails,
   joinMeetingAsGuest,
   type MeetingDetail,
 } from "@/lib/api";
+import { getAuthSession } from "@/lib/auth";
 import {
   extractMeetingCode,
   formatDateTime,
@@ -81,15 +84,30 @@ export function JoinPreviewView({ code }: JoinPreviewViewProps) {
   useEffect(() => {
     if (!normalizedCode) return;
 
+    if (!getAuthSession()) {
+      router.replace(`/login?next=${encodeURIComponent(`/join/${normalizedCode}`)}`);
+      return;
+    }
+
     let active = true;
-    getMeetingDetails(normalizedCode)
-      .then((data) => {
+    Promise.all([
+      getMeetingDetails(normalizedCode),
+      getCurrentUser().catch(() => null),
+    ])
+      .then(([data, me]) => {
         if (!active) return;
         setMeeting(data);
+        if (me?.name) {
+          setDisplayName((prev) => prev || me.name);
+        }
         setLoadError(null);
       })
       .catch((err) => {
         if (!active) return;
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace(`/login?next=${encodeURIComponent(`/join/${normalizedCode}`)}`);
+          return;
+        }
         setLoadError(
           err instanceof Error ? err.message : "Meeting could not be found."
         );
@@ -100,7 +118,7 @@ export function JoinPreviewView({ code }: JoinPreviewViewProps) {
     return () => {
       active = false;
     };
-  }, [normalizedCode]);
+  }, [normalizedCode, router]);
 
   // Live pre-join camera & mic preview
   useEffect(() => {

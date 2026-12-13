@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ChatPanel } from "@/components/ChatPanel";
 import { CheckIcon, CopyIcon, UsersIcon } from "@/components/Icons";
 import { ServerWakeupBanner } from "@/components/ServerWakeupBanner";
@@ -12,6 +12,7 @@ import {
   type WhiteboardStroke,
 } from "@/components/WhiteboardPanel";
 import {
+  ApiError,
   assignCohost,
   endMeetingForAll,
   getCurrentUser,
@@ -43,6 +44,7 @@ import {
   saveRoomSession,
   type StoredRoomSession,
 } from "@/lib/format";
+import { getAuthSession } from "@/lib/auth";
 import { useWebRtcMesh } from "@/lib/useWebRtcMesh";
 
 interface MeetingRoomViewProps {
@@ -51,14 +53,10 @@ interface MeetingRoomViewProps {
 
 function computeActingHostId(
   list: Participant[],
-  hostUserId: number
+  hostUserId: string
 ): number | null {
-  const mainHost = list.find(
-    (p) => p.user_id === hostUserId && p.role === "host"
-  );
-  if (mainHost) return mainHost.id;
-  const cohost = list.find((p) => p.role === "cohost");
-  return cohost ? cohost.id : null;
+  const mainHost = list.find((p) => p.user_id === hostUserId);
+  return mainHost ? mainHost.id : null;
 }
 
 export function MeetingRoomView({ code }: MeetingRoomViewProps) {
@@ -66,13 +64,18 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
   const searchParams = useSearchParams();
   const initialMic = searchParams.get("mic") !== "0";
   const initialVideo = searchParams.get("video") !== "0";
+  const debugMode = searchParams.get("debug") === "1";
+  const forceRelay = searchParams.get("relay") === "1";
 
   const [meeting, setMeeting] = useState<MeetingDetail | null>(null);
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [chatEnabled, setChatEnabled] = useState(true);
-  const [sidebarTab, setSidebarTab] = useState<"participants" | "chat">("participants");
-  const [actingHostId, setActingHostId] = useState<number | null>(null);
+  const [activePanel, setActivePanel] = useState<"participants" | "chat" | null>(
+    null
+  );
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [roomSession, setRoomSession] = useState<StoredRoomSession | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -83,6 +86,8 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
   const [micOn, setMicOn] = useState(initialMic);
   const [videoOn, setVideoOn] = useState(initialVideo);
   const [wsConnected, setWsConnected] = useState(false);
+  const [wsReconnectTick, setWsReconnectTick] = useState(0);
+  const wsReconnectAttemptRef = useRef(0);
   const [connectedIds, setConnectedIds] = useState<number[]>([]);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -99,13 +104,61 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [controlError, setControlError] = useState<string | null>(null);
   const [ending, setEnding] = useState(false);
+  const [mediaRetryTick, setMediaRetryTick] = useState(0);
+  const [micPermissionState, setMicPermissionState] = useState<string>("unknown");
+  const [playErrors, setPlayErrors] = useState<Record<number, string>>({});
+  const [audioPausedByPeer, setAudioPausedByPeer] = useState<
+    Record<number, boolean | null>
+  >({});
 
   const wsRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const audioTrackRef = useRef<MediaStreamTrack | null>(null);
+  const videoTrackRef = useRef<MediaStreamTrack | null>(null);
+  const micOnRef = useRef(micOn);
+  const videoOnRef = useRef(videoOn);
+  const lastServerMutedRef = useRef<boolean | null>(null);
+  const selfMuteInFlightRef = useRef(false);
   const screenStreamRef = useRef<MediaStream | null>(null);
+  const shareConfirmedByServerRef = useRef(false);
+  const shareRequestPendingRef = useRef(false);
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
+  const canScreenShare = useSyncExternalStore(
+    () => () => {},
+    () =>
+      typeof navigator !== "undefined" &&
+      Boolean(navigator.mediaDevices?.getDisplayMedia),
+    () => true
+  );
+
+  useEffect(() => {
+    micOnRef.current = micOn;
+  }, [micOn]);
+
+  useEffect(() => {
+    videoOnRef.current = videoOn;
+  }, [videoOn]);
+
+  const syncLocalStream = useCallback(() => {
+    const tracks: MediaStreamTrack[] = [];
+    if (audioTrackRef.current && audioTrackRef.current.readyState === "live") {
+      tracks.push(audioTrackRef.current);
+    } else {
+      audioTrackRef.current = null;
+    }
+    if (videoTrackRef.current && videoTrackRef.current.readyState === "live") {
+      tracks.push(videoTrackRef.current);
+    } else {
+      videoTrackRef.current = null;
+    }
+    const nextStream = tracks.length > 0 ? new MediaStream(tracks) : null;
+    streamRef.current = nextStream;
+    setLocalStream(nextStream);
+  }, []);
 
   const stopLocalScreenShare = useCallback((notifyServer = true) => {
+    shareConfirmedByServerRef.current = false;
+    const hadLocalShare = Boolean(screenStreamRef.current);
     if (screenStreamRef.current) {
       screenStreamRef.current.getTracks().forEach((track) => {
         track.onended = null;
@@ -114,12 +167,26 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
       screenStreamRef.current = null;
     }
     setScreenStream(null);
-    if (notifyServer && wsRef.current?.readyState === WebSocket.OPEN) {
+    if (
+      notifyServer &&
+      hadLocalShare &&
+      wsRef.current?.readyState === WebSocket.OPEN
+    ) {
       wsRef.current.send(JSON.stringify({ type: "share_stop" }));
     }
   }, []);
 
   const stopAllTracks = useCallback(() => {
+    if (audioTrackRef.current) {
+      audioTrackRef.current.onended = null;
+      audioTrackRef.current.stop();
+      audioTrackRef.current = null;
+    }
+    if (videoTrackRef.current) {
+      videoTrackRef.current.onended = null;
+      videoTrackRef.current.stop();
+      videoTrackRef.current = null;
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
@@ -130,6 +197,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
   const {
     remoteStreams,
     peerStates,
+    debugStats,
     handleSignal,
     resetPeer,
     setIceServers,
@@ -142,6 +210,8 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     localStream,
     screenTrack: screenStream?.getVideoTracks()[0] ?? null,
     enabled: Boolean(meeting && roomSession && !endedNotice && !removedNotice),
+    debugMode,
+    forceRelay,
   });
 
   const handleSignalRef = useRef(handleSignal);
@@ -164,10 +234,15 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     let active = true;
 
     async function initRoom() {
+      if (!getAuthSession()) {
+        router.replace(`/login?next=${encodeURIComponent(`/meeting/${code}`)}`);
+        return;
+      }
+
       try {
         const [detail, me] = await Promise.all([
           getMeetingDetails(code),
-          getCurrentUser().catch(() => null),
+          getCurrentUser(),
         ]);
         if (!active) return;
 
@@ -203,12 +278,6 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
           setParticipants(hostSession.meeting.participants);
           setMessages(hostSession.meeting.messages ?? []);
           setChatEnabled(hostSession.meeting.chat_enabled ?? true);
-          setActingHostId(
-            computeActingHostId(
-              hostSession.meeting.participants,
-              hostSession.meeting.host_id
-            )
-          );
         } else if (!session) {
           router.replace(`/join/${detail.meeting_code}`);
           return;
@@ -217,15 +286,16 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
           setParticipants(detail.participants);
           setMessages(detail.messages ?? []);
           setChatEnabled(detail.chat_enabled ?? true);
-          setActingHostId(
-            computeActingHostId(detail.participants, detail.host_id)
-          );
         }
 
         setRoomSession(session);
         setError(null);
       } catch (err) {
         if (!active) return;
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace(`/login?next=${encodeURIComponent(`/meeting/${code}`)}`);
+          return;
+        }
         setError(
           err instanceof Error ? err.message : "Unable to load meeting room."
         );
@@ -261,8 +331,12 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     const wsUrl = getMeetingWsUrl(meetingCode, roomToken);
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
+    let intentionalClose = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     ws.onopen = () => {
+      wsReconnectAttemptRef.current = 0;
+      shareRequestPendingRef.current = false;
       setWsConnected(true);
     };
 
@@ -283,6 +357,17 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
         stopLocalScreenShare(false);
         markRoomSessionRemoved(meetingCode);
         setRemovedNotice(true);
+        return;
+      }
+      if (!intentionalClose && event.code !== 4001) {
+        const delayMs = Math.min(
+          10_000,
+          1000 * 2 ** wsReconnectAttemptRef.current
+        );
+        wsReconnectAttemptRef.current += 1;
+        reconnectTimer = setTimeout(() => {
+          setWsReconnectTick((t) => t + 1);
+        }, delayMs);
       }
     };
 
@@ -317,16 +402,27 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
         } else if (msg.type === "share_state") {
           const nextSharerId =
             typeof msg.sharer_id === "number" ? msg.sharer_id : null;
+          const nextAllowedIds = Array.isArray(msg.allowed_sharer_ids)
+            ? msg.allowed_sharer_ids
+            : [];
+          const nextPendingIds = Array.isArray(msg.pending_request_ids)
+            ? msg.pending_request_ids
+            : [];
+          const isNowPending = nextPendingIds.includes(participantId);
+          const isNowAllowed = nextAllowedIds.includes(participantId);
+          if (shareRequestPendingRef.current && !isNowPending && !isNowAllowed) {
+            setControlError("The host declined your screen share request.");
+          }
+          shareRequestPendingRef.current = isNowPending;
           setSharerId(nextSharerId);
-          setAllowedSharerIds(
-            Array.isArray(msg.allowed_sharer_ids) ? msg.allowed_sharer_ids : []
-          );
-          setPendingShareRequestIds(
-            Array.isArray(msg.pending_request_ids)
-              ? msg.pending_request_ids
-              : []
-          );
-          if (screenStreamRef.current && nextSharerId !== participantId) {
+          setAllowedSharerIds(nextAllowedIds);
+          setPendingShareRequestIds(nextPendingIds);
+          if (nextSharerId === participantId) {
+            shareConfirmedByServerRef.current = true;
+          } else if (
+            screenStreamRef.current &&
+            (nextSharerId !== null || shareConfirmedByServerRef.current)
+          ) {
             stopLocalScreenShare(false);
           }
         } else if (msg.type === "share_error") {
@@ -369,17 +465,23 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
           if (Array.isArray(msg.connected_ids)) {
             setConnectedIds(msg.connected_ids);
           }
-          if (msg.acting_host_id !== undefined) {
-            setActingHostId(msg.acting_host_id);
-          }
 
           const self = msg.participants.find((p) => p.id === participantId);
           if (self) {
-            setMicOn(!self.is_muted);
+            if (lastServerMutedRef.current === null) {
+              lastServerMutedRef.current = self.is_muted;
+              if (!(initialMic === false && !self.is_muted)) {
+                setMicOn(!self.is_muted);
+              }
+            } else if (self.is_muted !== lastServerMutedRef.current) {
+              lastServerMutedRef.current = self.is_muted;
+              setMicOn(!self.is_muted);
+            }
             if (self.is_video_on === false || self.can_video === false) {
               setVideoOn(false);
             }
-            if (self.role !== roomRole) {
+            const effectiveRole = self.is_host ? "host" : self.role;
+            if (effectiveRole !== roomRole) {
               refreshRoomToken(meetingCode, roomToken)
                 .then((res) => {
                   const updated: StoredRoomSession = {
@@ -430,6 +532,8 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     };
 
     return () => {
+      intentionalClose = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       setWsConnected(false);
       setConnectedIds([]);
       setSharerId(null);
@@ -449,91 +553,178 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     roomDisplayName,
     endedNotice,
     removedNotice,
+    wsReconnectTick,
+    initialMic,
     stopAllTracks,
     stopLocalScreenShare,
   ]);
 
-  // Sync mute state on existing audio track without tearing down video
+  // Watch microphone permission changes so late permission grants acquire the mic automatically
   useEffect(() => {
-    const stream = streamRef.current;
-    if (!stream) return;
-    stream.getAudioTracks().forEach((track) => {
-      track.enabled = micOn;
-    });
-  }, [micOn]);
+    if (typeof navigator === "undefined" || !navigator.permissions?.query) {
+      return;
+    }
+    let statusRef: PermissionStatus | null = null;
+    let active = true;
+    navigator.permissions
+      .query({ name: "microphone" as PermissionName })
+      .then((status) => {
+        if (!active) return;
+        statusRef = status;
+        setMicPermissionState(status.state);
+        status.onchange = () => {
+          setMicPermissionState(status.state);
+          if (
+            status.state === "granted" &&
+            (!audioTrackRef.current || audioTrackRef.current.readyState !== "live")
+          ) {
+            setMediaRetryTick((t) => t + 1);
+          }
+        };
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (statusRef) statusRef.onchange = null;
+    };
+  }, []);
 
-  // Request camera/mic via WebRTC getUserMedia (works on laptop, phone, and tablet)
+  // Acquire and manage microphone track independently (never stopped on mute, camera toggle, or screen share)
   useEffect(() => {
     if (!meeting || endedNotice || removedNotice) return;
-    if (!micOn && !videoOn) {
-      const t = setTimeout(() => stopAllTracks(), 0);
-      return () => clearTimeout(t);
+
+    const existingAudio = audioTrackRef.current;
+    if (existingAudio && existingAudio.readyState === "live") {
+      existingAudio.enabled = micOn;
+      return;
     }
 
-    // If we already have the needed tracks, just toggle enabled instead of reacquiring
-    const existing = streamRef.current;
-    if (existing) {
-      const hasVideo = existing.getVideoTracks().length > 0;
-      const hasAudio = existing.getAudioTracks().length > 0;
-      if ((!videoOn || hasVideo) && (!micOn || hasAudio)) {
-        existing.getVideoTracks().forEach((t) => {
-          t.enabled = videoOn;
-        });
-        existing.getAudioTracks().forEach((t) => {
-          t.enabled = micOn;
-        });
-        return;
-      }
-    }
-
-    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+    if (!micOn) return;
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia
+    ) {
       return;
     }
 
     let cancelled = false;
     navigator.mediaDevices
-      .getUserMedia({
-        audio: micOn,
-        video: videoOn ? { facingMode: "user" } : false,
-      })
-      .catch((err) => {
-        if (micOn && videoOn) {
-          return navigator.mediaDevices
-            .getUserMedia({ audio: true, video: false })
-            .then((audioOnlyStream) => {
-              if (!cancelled) {
-                setMediaError(
-                  "Camera unavailable; joined with microphone audio only."
-                );
-              }
-              return audioOnlyStream;
-            });
-        }
-        throw err;
-      })
+      .getUserMedia({ audio: true, video: false })
       .then((stream) => {
-        if (cancelled) {
+        const track = stream.getAudioTracks()[0];
+        if (cancelled || !track) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
-        stopAllTracks();
-        streamRef.current = stream;
-        setLocalStream(stream);
-        if (stream.getVideoTracks().length > 0 || !videoOn) {
-          setMediaError(null);
+        stream.getTracks().forEach((t) => {
+          if (t !== track) t.stop();
+        });
+        track.enabled = micOnRef.current;
+        track.onended = () => {
+          if (audioTrackRef.current === track) {
+            audioTrackRef.current = null;
+            syncLocalStream();
+          }
+        };
+        audioTrackRef.current = track;
+        console.log("[AudioTest][Mic] acquired", {
+          id: track.id,
+          label: track.label,
+          readyState: track.readyState,
+          enabled: track.enabled,
+          muted: track.muted,
+        });
+        syncLocalStream();
+        setMediaError((prev) =>
+          prev && prev.toLowerCase().includes("microphone") ? null : prev
+        );
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        console.warn("[AudioTest][Mic] getUserMedia failed", err);
+        const detail =
+          err instanceof DOMException
+            ? `${err.name}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : "Permission denied or unavailable";
+        setMediaError(`Microphone unavailable (${detail}).`);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    meeting,
+    endedNotice,
+    removedNotice,
+    micOn,
+    mediaRetryTick,
+    syncLocalStream,
+  ]);
+
+  // Acquire and manage camera track independently (never stops or restarts the mic track)
+  useEffect(() => {
+    if (!meeting || endedNotice || removedNotice) return;
+
+    if (!videoOn) {
+      if (videoTrackRef.current) {
+        videoTrackRef.current.onended = null;
+        videoTrackRef.current.stop();
+        videoTrackRef.current = null;
+        syncLocalStream();
+      }
+      return;
+    }
+
+    const existingVideo = videoTrackRef.current;
+    if (existingVideo && existingVideo.readyState === "live") {
+      existingVideo.enabled = true;
+      return;
+    }
+
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    navigator.mediaDevices
+      .getUserMedia({ audio: false, video: { facingMode: "user" } })
+      .then((stream) => {
+        const track = stream.getVideoTracks()[0];
+        if (cancelled || !videoOnRef.current || !track) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
         }
+        stream.getTracks().forEach((t) => {
+          if (t !== track) t.stop();
+        });
+        track.onended = () => {
+          if (videoTrackRef.current === track) {
+            videoTrackRef.current = null;
+            syncLocalStream();
+          }
+        };
+        videoTrackRef.current = track;
+        syncLocalStream();
+        setMediaError((prev) =>
+          prev && prev.toLowerCase().includes("camera") ? null : prev
+        );
       })
       .catch(() => {
         if (cancelled) return;
         setMediaError(
-          "Camera or microphone permission was denied or unavailable on this device."
+          "Camera unavailable; continuing with microphone audio only."
         );
       });
 
     return () => {
       cancelled = true;
     };
-  }, [meeting, endedNotice, removedNotice, micOn, videoOn, stopAllTracks]);
+  }, [meeting, endedNotice, removedNotice, videoOn, mediaRetryTick, syncLocalStream]);
 
   useEffect(() => {
     return () => {
@@ -545,7 +736,11 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
   const sendShareControl = useCallback(
     (payload: Record<string, unknown>) => {
       const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        setControlError("Not connected to the meeting yet. Please try again.");
+        return;
+      }
+      setControlError(null);
       ws.send(JSON.stringify(payload));
     },
     []
@@ -556,6 +751,15 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
       typeof navigator === "undefined" ||
       !navigator.mediaDevices?.getDisplayMedia
     ) {
+      setControlError(
+        "Screen sharing is not supported on this browser (e.g. mobile/phone browsers). You can still view shared screens."
+      );
+      return;
+    }
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      setControlError(
+        "Cannot start screen share while disconnected from the meeting room."
+      );
       return;
     }
     setControlError(null);
@@ -567,17 +771,25 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
       const track = stream.getVideoTracks()[0];
       if (!track) {
         stream.getTracks().forEach((t) => t.stop());
+        setControlError("No video track returned by the screen share picker.");
         return;
       }
       stopLocalScreenShare(false);
       track.onended = () => {
         stopLocalScreenShare(true);
       };
+      shareConfirmedByServerRef.current = false;
       screenStreamRef.current = stream;
       setScreenStream(stream);
       sendShareControl({ type: "share_start" });
-    } catch {
-      // User cancelled screen picker
+    } catch (err: unknown) {
+      const detail =
+        err instanceof DOMException
+          ? `${err.name}: ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : "Screen share cancelled or blocked";
+      setControlError(`Screen share failed (${detail}).`);
     }
   };
 
@@ -623,15 +835,60 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     }
   };
 
+  const handleToggleSelfMute = async () => {
+    if (!meeting || !roomSession || selfMuteInFlightRef.current) return;
+    setControlError(null);
+    const nextMicOn = !micOn;
+    micOnRef.current = nextMicOn;
+    setMicOn(nextMicOn);
+    if (audioTrackRef.current) {
+      audioTrackRef.current.enabled = nextMicOn;
+    }
+    if (
+      nextMicOn &&
+      (!audioTrackRef.current || audioTrackRef.current.readyState !== "live")
+    ) {
+      setMediaRetryTick((t) => t + 1);
+    }
+    const serverMuted = lastServerMutedRef.current;
+    if (serverMuted !== !nextMicOn) {
+      selfMuteInFlightRef.current = true;
+      try {
+        const updated = await toggleParticipantMute(
+          meeting.meeting_code,
+          roomSession.participantId,
+          roomSession.token
+        );
+        lastServerMutedRef.current = updated.is_muted;
+      } catch (err) {
+        setControlError(
+          err instanceof Error ? err.message : "Unable to toggle mute."
+        );
+      } finally {
+        selfMuteInFlightRef.current = false;
+      }
+    }
+  };
+
   const handleToggleParticipantMute = async (targetId: number) => {
     if (!meeting || !roomSession) return;
     setControlError(null);
     try {
-      await toggleParticipantMute(
+      const updated = await toggleParticipantMute(
         meeting.meeting_code,
         targetId,
         roomSession.token
       );
+      if (targetId === roomSession.participantId) {
+        lastServerMutedRef.current = updated.is_muted;
+        setMicOn(!updated.is_muted);
+        if (
+          !updated.is_muted &&
+          (!audioTrackRef.current || audioTrackRef.current.readyState !== "live")
+        ) {
+          setMediaRetryTick((t) => t + 1);
+        }
+      }
     } catch (err) {
       setControlError(
         err instanceof Error ? err.message : "Unable to toggle mute."
@@ -789,7 +1046,7 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
       el.srcObject = sharerStream;
     }
     el.play().catch(() => {});
-  }, [sharerStream]);
+  }, [sharerStream, activeSharer?.id]);
 
   if (loading) {
     return (
@@ -872,18 +1129,13 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
 
   const inviteLink = buildInviteLink(meeting.meeting_code);
   const isMainHost = roomSession?.role === "host";
-  const hasHostControl =
-    roomSession !== null &&
-    (roomSession.participantId === actingHostId || isMainHost);
-  const canEndForAll = hasHostControl && meeting.status === "live";
+  const hasHostControl = isMainHost || roomSession?.role === "cohost";
+  const canEndForAll = isMainHost && meeting.status === "live";
   const selfParticipant = participants.find(
     (p) => p.id === roomSession?.participantId
   );
   const selfCanChat = selfParticipant?.can_chat ?? true;
   const selfCanVideo = hasHostControl || (selfParticipant?.can_video ?? true);
-  const canScreenShare =
-    typeof navigator !== "undefined" &&
-    Boolean(navigator.mediaDevices?.getDisplayMedia);
   const selfIsSharing =
     roomSession !== null && sharerId === roomSession.participantId;
   const selfCanShare =
@@ -895,536 +1147,94 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
     pendingShareRequestIds.includes(roomSession.participantId);
 
   return (
-    <div className="flex min-h-screen flex-col justify-between bg-surface-meeting text-white">
-      {/* Top Room Header */}
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 px-4 py-3.5 sm:px-6">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
-              {meeting.status.toUpperCase()}
-            </span>
-            <h1 className="truncate text-base font-semibold sm:text-lg">
-              {meeting.title}
-            </h1>
-          </div>
-          <p className="mt-0.5 text-xs text-white/65">
-            Host:{" "}
-            <span className="font-medium text-white">{meeting.host.name}</span>{" "}
-            · ID:{" "}
-            <span className="font-mono text-white/90">
-              {formatMeetingCode(meeting.meeting_code)}
-            </span>
-            {meeting.description ? ` · Purpose: ${meeting.description}` : ""}
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-white/80">
-            <UsersIcon className="h-3.5 w-3.5" />
-            {participants.length} in room
-          </span>
-
-          {canEndForAll ? (
-            <button
-              type="button"
-              disabled={ending}
-              onClick={handleEndForAll}
-              className="rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-60"
-            >
-              {ending ? "Ending..." : "End Meeting for All"}
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={handleLeave}
-              className="rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-red-700"
-            >
-              Leave
-            </button>
-          )}
-        </div>
-      </header>
-
-      {/* Main Room Grid: Video Grid + Participants/Chat Sidebar */}
-      <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-6 px-4 py-6 lg:grid-cols-12">
-        {/* Left/Center Video Grid & Invite Bar */}
-        <div className="flex flex-col justify-between gap-4 lg:col-span-7">
-          <div className="space-y-4">
-            {mediaError && (
-              <div
-                role="status"
-                className="rounded-xl border border-amber-400/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200"
-              >
-                {mediaError}
-              </div>
-            )}
-            {!selfCanVideo && (
-              <div
-                role="status"
-                className="rounded-xl border border-red-400/30 bg-red-950/40 px-4 py-2.5 text-xs text-red-200"
-              >
-                Your camera has been blocked by the host.
-              </div>
-            )}
-            {audioBlocked && (
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-brand-blue/40 bg-brand-blue/15 px-4 py-2.5 text-xs text-sky-100">
-                <span>Browser blocked automatic audio playback.</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    document.querySelectorAll("audio").forEach((el) => {
-                      el.play().catch(() => {});
-                    });
-                    setAudioBlocked(false);
-                  }}
-                  className="rounded-lg bg-brand-blue px-3 py-1 font-semibold text-white hover:bg-brand-blue-hover"
-                >
-                  Enable Audio
-                </button>
-              </div>
-            )}
-
-            {hasHostControl && pendingShareRequestIds.length > 0 && (
-              <div className="space-y-2 rounded-xl border border-sky-400/30 bg-sky-950/30 px-4 py-3 text-xs text-sky-100">
-                {pendingShareRequestIds.map((reqId) => {
-                  const requester = participants.find((p) => p.id === reqId);
-                  if (!requester) return null;
-                  return (
-                    <div
-                      key={reqId}
-                      className="flex flex-wrap items-center justify-between gap-2"
-                    >
-                      <span>
-                        <strong className="font-semibold text-white">
-                          {requester.display_name}
-                        </strong>{" "}
-                        requested to share their screen.
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            sendShareControl({
-                              type: "share_approve",
-                              target_id: reqId,
-                            })
-                          }
-                          className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
-                        >
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            sendShareControl({
-                              type: "share_deny",
-                              target_id: reqId,
-                            })
-                          }
-                          className="rounded-lg bg-white/15 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/25"
-                        >
-                          Deny
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {whiteboardOpen && (
-              <WhiteboardPanel
-                strokes={whiteboardStrokes}
-                canEdit={hasHostControl}
-                onSendStrokes={(strokes) =>
-                  sendShareControl({ type: "wb_strokes", strokes })
-                }
-                onUndo={() => sendShareControl({ type: "wb_undo" })}
-                onClear={() => sendShareControl({ type: "wb_clear" })}
-                onClose={() => sendShareControl({ type: "wb_close" })}
+    <div className="flex h-screen flex-col justify-between overflow-hidden bg-black text-white">
+      {/* Zoom-style Compact Top Bar */}
+      <header className="relative z-30 flex items-center justify-between border-b border-white/10 bg-[#111111] px-3 py-2 sm:px-4">
+        <div className="relative flex min-w-0 items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setInfoOpen((prev) => !prev)}
+            aria-label="Meeting details"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#242424] text-white/85 transition-colors hover:bg-[#333333]"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
               />
-            )}
-
-            {activeSharer && (
-              <div className="overflow-hidden rounded-2xl border border-white/15 bg-black/80">
-                <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-2 text-xs">
-                  <span className="font-semibold text-sky-200">
-                    {activeSharer.id === roomSession?.participantId
-                      ? "You are sharing your screen"
-                      : `${activeSharer.display_name} is sharing their screen`}
-                  </span>
-                  {(activeSharer.id === roomSession?.participantId ||
-                    hasHostControl) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (activeSharer.id === roomSession?.participantId) {
-                          stopLocalScreenShare(true);
-                        } else {
-                          sendShareControl({
-                            type: "share_revoke",
-                            target_id: activeSharer.id,
-                          });
-                        }
-                      }}
-                      className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-700"
-                    >
-                      Stop Sharing
-                    </button>
-                  )}
-                </div>
-                <div className="flex h-80 w-full items-center justify-center bg-black sm:h-[420px]">
-                  {sharerStream && sharerStream.getVideoTracks().length > 0 ? (
-                    <video
-                      ref={screenVideoRef}
-                      autoPlay
-                      playsInline
-                      muted
-                      className="h-full w-full object-contain"
-                    />
-                  ) : (
-                    <span className="text-xs text-white/60">
-                      Connecting screen share...
-                    </span>
-                  )}
-                </div>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              {participants.map((p) => {
-                const isSelf = roomSession?.participantId === p.id;
-                const roleLabel =
-                  p.role === "host"
-                    ? "Host"
-                    : p.role === "cohost"
-                      ? "Co-Host"
-                      : undefined;
-                const tileStream = isSelf
-                  ? localStream
-                  : remoteStreams[p.id] ?? null;
-                const isSharing = sharerId === p.id;
-
-                return (
-                  <VideoTile
-                    key={p.id}
-                    name={isSelf ? `${p.display_name} (You)` : p.display_name}
-                    roleLabel={roleLabel}
-                    isMuted={p.is_muted}
-                    isVideoOn={
-                      isSharing
-                        ? false
-                        : isSelf
-                          ? Boolean(videoOn && !mediaError && selfCanVideo)
-                          : p.is_video_on ?? true
-                    }
-                    stream={tileStream}
-                    isLocal={isSelf}
-                    connectionState={isSelf ? undefined : peerStates[p.id]}
-                    onAudioBlocked={() => setAudioBlocked(true)}
-                  />
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
-            <label
-              htmlFor="room-invite-link"
-              className="block text-xs font-semibold uppercase tracking-wider text-white/60"
-            >
-              Invite Link
-            </label>
-            <div className="mt-2 flex flex-col gap-2 sm:flex-row">
-              <input
-                id="room-invite-link"
-                type="text"
-                readOnly
-                value={inviteLink}
-                className="min-w-0 flex-1 rounded-xl border border-white/15 bg-black/30 px-3.5 py-2 font-mono text-xs text-white/90 focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={handleCopyInvite}
-                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-brand-blue px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-brand-blue-hover"
-              >
-                {copied ? (
-                  <>
-                    <CheckIcon className="h-4 w-4" />
-                    Copied
-                  </>
-                ) : (
-                  <>
-                    <CopyIcon className="h-4 w-4" />
-                    Copy Invite Link
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Right: Live Participants & Chat Panel */}
-        <aside
-          aria-label="Room participants and chat"
-          className="flex flex-col rounded-2xl border border-white/10 bg-white/5 p-5 lg:col-span-5"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
-            <div className="flex items-center gap-1 rounded-xl bg-black/30 p-1">
-              <button
-                type="button"
-                onClick={() => setSidebarTab("participants")}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
-                  sidebarTab === "participants"
-                    ? "bg-brand-blue text-white"
-                    : "text-white/70 hover:text-white"
-                }`}
-              >
-                Participants ({participants.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setSidebarTab("chat")}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
-                  sidebarTab === "chat"
-                    ? "bg-brand-blue text-white"
-                    : "text-white/70 hover:text-white"
-                }`}
-              >
-                Chat ({messages.length})
-              </button>
-            </div>
-
-            {sidebarTab === "participants" && hasHostControl && (
-              <button
-                type="button"
-                onClick={handleMuteAll}
-                className="rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-white/20"
-              >
-                Mute All
-              </button>
-            )}
-          </div>
-
-          {controlError && (
-            <p
-              role="alert"
-              className="mt-3 rounded-lg border border-red-400/30 bg-red-950/50 px-3 py-2 text-xs text-red-200"
-            >
-              {controlError}
-            </p>
-          )}
-
-          {sidebarTab === "chat" ? (
-            <ChatPanel
-              messages={messages}
-              chatEnabled={chatEnabled}
-              selfCanChat={selfCanChat}
-              hasHostControl={hasHostControl}
-              onSendMessage={handleSendChatMessage}
-              onToggleGlobalChat={handleToggleGlobalChat}
-            />
-          ) : (
-            <ul className="mt-3 space-y-2.5 overflow-y-auto">
-              {participants.map((p) => {
-                const isSelf = roomSession?.participantId === p.id;
-                const isParticipantHost = p.role === "host";
-                const isParticipantCohost = p.role === "cohost";
-                const isActingHost = p.id === actingHostId && isParticipantCohost;
-                const pCanChat = p.can_chat ?? true;
-                const pCanVideo = p.can_video ?? true;
-                const pVideoOn = p.is_video_on ?? true;
-
-                return (
-                  <li
-                    key={p.id}
-                    className="flex flex-col gap-2 rounded-xl border border-white/10 bg-black/25 p-3"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-brand-blue/80 text-xs font-bold text-white">
-                          {getInitials(p.display_name)}
-                        </span>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <p className="truncate text-xs font-semibold text-white">
-                              {p.display_name}
-                              {isSelf ? " (You)" : ""}
-                            </p>
-                            {isParticipantHost && (
-                              <span className="rounded bg-brand-orange/25 px-1.5 py-0.5 text-[10px] font-semibold text-orange-200">
-                                Host
-                              </span>
-                            )}
-                            {isParticipantCohost && (
-                              <span className="rounded bg-brand-blue/30 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200">
-                                {isActingHost ? "Acting Host (Co-Host)" : "Co-Host"}
-                              </span>
-                            )}
-                            {!pCanChat && (
-                              <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
-                                Chat Off
-                              </span>
-                            )}
-                            {!pCanVideo && (
-                              <span className="rounded bg-red-500/20 px-1.5 py-0.5 text-[10px] font-medium text-red-200">
-                                Cam Blocked
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-[10px] text-white/55">
-                            {p.is_muted ? "Muted" : "Unmuted"} ·{" "}
-                            {pVideoOn ? "Cam On" : "Cam Off"}
-                          </p>
-                        </div>
-                      </div>
-
-                      {/* Mute/Unmute button: self always, or others only for host/acting-host */}
-                      {(isSelf || (hasHostControl && !isParticipantHost)) && (
-                        <button
-                          type="button"
-                          onClick={() => handleToggleParticipantMute(p.id)}
-                          className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                            p.is_muted
-                              ? "bg-red-500/20 text-red-200 hover:bg-red-500/35"
-                              : "bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/35"
-                          }`}
-                        >
-                          {p.is_muted ? "Unmute" : "Mute"}
-                        </button>
-                      )}
-                    </div>
-
-                    {/* Host-only actions per participant */}
-                    {hasHostControl && !isParticipantHost && !isSelf && (
-                      <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-white/10 pt-2">
-                        {pVideoOn && (
-                          <button
-                            type="button"
-                            onClick={() => handleTurnCamOff(p.id)}
-                            className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-white/85 hover:bg-white/15"
-                          >
-                            Turn Cam Off
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => handleToggleCamPermission(p.id)}
-                          className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-red-200 hover:bg-white/15"
-                        >
-                          {pCanVideo ? "Block Cam" : "Allow Cam"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleToggleParticipantChat(p.id)}
-                          className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-amber-200 hover:bg-white/15"
-                        >
-                          {pCanChat ? "Disable chat" : "Enable chat"}
-                        </button>
-                        {isMainHost && !isParticipantCohost && (
-                          <button
-                            type="button"
-                            onClick={() => handleAssignCohost(p.id)}
-                            className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-sky-200 hover:bg-white/15"
-                          >
-                            Make Co-Host
-                          </button>
-                        )}
-                        {(sharerId === p.id ||
-                          allowedSharerIds.includes(p.id)) && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              sendShareControl({
-                                type: "share_revoke",
-                                target_id: p.id,
-                              })
-                            }
-                            className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-sky-200 hover:bg-white/15"
-                          >
-                            {sharerId === p.id ? "Stop Share" : "Revoke Share"}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveParticipant(p.id)}
-                          className="rounded-lg bg-red-600/80 px-2 py-1 text-[10px] font-semibold text-white hover:bg-red-600"
-                        >
-                          Remove
-                        </button>
-                      </div>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </aside>
-      </main>
-
-      {/* Bottom Meeting Controls Toolbar */}
-      <footer className="border-t border-white/10 bg-black/30 px-4 py-3.5">
-        <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-center gap-3">
-          {roomSession && (
-            <button
-              type="button"
-              onClick={() => handleToggleParticipantMute(roomSession.participantId)}
-              className={`rounded-full px-4 py-2 text-xs font-semibold transition-colors ${
-                micOn
-                  ? "bg-white/15 text-white hover:bg-white/25"
-                  : "bg-red-500/25 text-red-200 hover:bg-red-500/35"
-              }`}
-            >
-              {micOn ? "Mute Mic" : "Unmute Mic"}
-            </button>
-          )}
+            </svg>
+          </button>
 
           <button
             type="button"
-            disabled={!selfCanVideo}
-            onClick={handleToggleSelfVideo}
-            className={`rounded-full px-4 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-              videoOn
-                ? "bg-white/15 text-white hover:bg-white/25"
-                : "bg-red-500/25 text-red-200 hover:bg-red-500/35"
-            }`}
+            onClick={() => setInfoOpen((prev) => !prev)}
+            className="flex min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-left transition-colors hover:bg-white/10"
           >
-            {selfCanVideo
-              ? videoOn
-                ? "Stop Video"
-                : "Start Video"
-              : "Camera Blocked"}
+            <span className="truncate text-sm font-semibold text-white sm:text-base">
+              {meeting.title}
+            </span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" className="shrink-0 text-white/70" aria-hidden="true">
+              <path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
           </button>
 
-          {canScreenShare &&
-            (selfIsSharing ? (
-              <button
-                type="button"
-                onClick={() => stopLocalScreenShare(true)}
-                className="rounded-full bg-brand-blue px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-brand-blue-hover"
-              >
-                Stop Sharing
-              </button>
-            ) : selfCanShare ? (
-              <button
-                type="button"
-                onClick={handleStartScreenShare}
-                className="rounded-full bg-white/15 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-white/25"
-              >
-                Share Screen
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={selfShareRequested}
-                onClick={() => sendShareControl({ type: "share_request" })}
-                className="rounded-full bg-white/15 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-white/25 disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {selfShareRequested ? "Share Requested" : "Request to Share"}
-              </button>
-            ))}
+          {infoOpen && (
+            <div className="absolute left-0 top-12 z-40 w-80 rounded-2xl border border-white/15 bg-[#1b1b1b] p-4 shadow-2xl">
+              <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
+                <span className="text-xs font-semibold uppercase tracking-wider text-white/60">
+                  Meeting Info
+                </span>
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  {meeting.status.toUpperCase()}
+                </span>
+              </div>
+              <div className="mt-3 space-y-2 text-xs">
+                <p className="text-white/70">
+                  Host: <span className="font-medium text-white">{meeting.host.name}</span>
+                </p>
+                <p className="text-white/70">
+                  Meeting ID:{" "}
+                  <span className="font-mono text-white">{formatMeetingCode(meeting.meeting_code)}</span>
+                </p>
+                {meeting.description && (
+                  <p className="text-white/70">{meeting.description}</p>
+                )}
+              </div>
+              <div className="mt-3 flex items-center gap-2 border-t border-white/10 pt-3">
+                <input
+                  type="text"
+                  readOnly
+                  value={inviteLink}
+                  className="min-w-0 flex-1 rounded-lg border border-white/15 bg-black/40 px-2.5 py-1.5 font-mono text-[11px] text-white/85 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={handleCopyInvite}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#0B5CFF] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#004AE0]"
+                >
+                  {copied ? (
+                    <>
+                      <CheckIcon className="h-3.5 w-3.5" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <CopyIcon className="h-3.5 w-3.5" />
+                      Copy
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
 
+        {/* Right circular Zoom header buttons */}
+        <div className="flex items-center gap-2">
           {hasHostControl && (
             <button
               type="button"
@@ -1433,32 +1243,867 @@ export function MeetingRoomView({ code }: MeetingRoomViewProps) {
                   type: whiteboardOpen ? "wb_close" : "wb_open",
                 })
               }
-              className={`rounded-full px-4 py-2 text-xs font-semibold transition-colors ${
+              aria-label="Toggle whiteboard"
+              title="Whiteboard"
+              className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
                 whiteboardOpen
-                  ? "bg-brand-blue text-white hover:bg-brand-blue-hover"
-                  : "bg-white/15 text-white hover:bg-white/25"
+                  ? "bg-[#0B5CFF] text-white"
+                  : "bg-[#242424] text-white/85 hover:bg-[#333333]"
               }`}
             >
-              {whiteboardOpen ? "Close Whiteboard" : "Whiteboard"}
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M12 20h9M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5Z"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => {
+              document.querySelectorAll("audio").forEach((el) => {
+                el.play().catch(() => {});
+              });
+              setAudioBlocked(false);
+            }}
+            aria-label="Speaker audio"
+            title={audioBlocked ? "Click to enable audio" : "Audio active"}
+            className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
+              audioBlocked
+                ? "animate-pulse bg-[#0B5CFF] text-white"
+                : "bg-[#242424] text-white/85 hover:bg-[#333333]"
+            }`}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M11 5L6 9H2v6h4l5 4V5ZM15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setActivePanel((p) => (p === "participants" ? null : "participants"))
+            }
+            aria-label="Toggle participants"
+            title={`Participants (${participants.length})`}
+            className={`flex h-9 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition-colors ${
+              activePanel === "participants"
+                ? "bg-[#0B5CFF] text-white"
+                : "bg-[#242424] text-white/85 hover:bg-[#333333]"
+            }`}
+          >
+            <UsersIcon className="h-4 w-4" />
+            <span>{participants.length}</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main Zoom Video Stage + Optional Slide-Over Panel */}
+      <main className="relative flex flex-1 overflow-hidden bg-black">
+        {/* Top-left floating security & mute badges (Zoom mobile/desktop look) */}
+        <div className="pointer-events-none absolute left-3 top-3 z-20 flex items-center gap-1.5">
+          <span
+            title="Authenticated meeting room"
+            className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#242424]/90 text-emerald-400"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4Z"
+                stroke="currentColor"
+                strokeWidth="2"
+              />
+              <path
+                d="M9 12l2 2 4-4"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </span>
+          {!micOn && (
+            <span
+              title="Microphone muted"
+              className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#242424]/90 text-red-400"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                />
+                <path
+                  d="M19 11a7 7 0 0 1-14 0M12 18v4M3 3l18 18"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </span>
+          )}
+        </div>
+
+        {/* Center Video / Share / Whiteboard Area */}
+        <div className="flex flex-1 flex-col gap-3 overflow-y-auto p-2 sm:p-4">
+          {mediaError && (
+            <div
+              role="status"
+              className="mx-auto flex w-full max-w-2xl items-center justify-between gap-2 rounded-xl border border-amber-400/30 bg-amber-500/15 px-4 py-2 text-xs text-amber-200"
+            >
+              <span>{mediaError}</span>
+              <button
+                type="button"
+                onClick={() => setMediaRetryTick((t) => t + 1)}
+                className="shrink-0 rounded-lg bg-amber-500/30 px-2.5 py-1 font-semibold text-amber-100 hover:bg-amber-500/45"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+          {!selfCanVideo && (
+            <div
+              role="status"
+              className="mx-auto w-full max-w-2xl rounded-xl border border-red-400/30 bg-red-950/50 px-4 py-2 text-xs text-red-200"
+            >
+              Your camera has been blocked by the host.
+            </div>
+          )}
+          {controlError && (
+            <div
+              role="alert"
+              className="mx-auto w-full max-w-2xl rounded-xl border border-red-400/30 bg-red-950/60 px-4 py-2 text-xs text-red-200"
+            >
+              {controlError}
+            </div>
+          )}
+          {audioBlocked && (
+            <div className="mx-auto flex w-full max-w-2xl items-center justify-between gap-3 rounded-xl border border-[#0B5CFF]/50 bg-[#0B5CFF]/20 px-4 py-2 text-xs text-sky-100">
+              <span>Browser blocked automatic audio playback.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  const els = Array.from(document.querySelectorAll("audio"));
+                  Promise.all(els.map((el) => el.play()))
+                    .then(() => {
+                      setAudioBlocked(false);
+                      setPlayErrors({});
+                    })
+                    .catch((err: unknown) => {
+                      const msg =
+                        err instanceof DOMException
+                          ? `${err.name}: ${err.message}`
+                          : err instanceof Error
+                            ? err.message
+                            : "Audio play() failed";
+                      setControlError(`Unable to start audio: ${msg}`);
+                    });
+                }}
+                className="rounded-lg bg-[#0B5CFF] px-3 py-1 font-semibold text-white hover:bg-[#004AE0]"
+              >
+                Enable Audio
+              </button>
+            </div>
+          )}
+
+          {debugMode && (
+            <div
+              data-testid="webrtc-debug-panel"
+              className="mx-auto w-full max-w-4xl rounded-xl border border-emerald-400/30 bg-slate-950/95 p-3 font-mono text-[11px] text-emerald-200"
+            >
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-1 text-xs font-semibold text-emerald-300">
+                <span>WebRTC Audio Debug (?debug=1)</span>
+                <span>
+                  ws={wsConnected ? "open" : "closed"} · micOn={String(micOn)} ·
+                  perm={micPermissionState} · localAudio=
+                  {(() => {
+                    const t = localStream?.getAudioTracks()[0] ?? null;
+                    return t
+                      ? `${t.readyState}/${t.enabled ? "enabled" : "disabled"}`
+                      : "null";
+                  })()}
+                </span>
+              </div>
+              <div className="space-y-1">
+                {participants
+                  .filter(
+                    (p) => p.id !== roomSession?.participantId && !p.is_mock
+                  )
+                  .map((p) => {
+                    const st = debugStats[p.id];
+                    const playErr = playErrors[p.id];
+                    return (
+                      <div
+                        key={p.id}
+                        className="flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded bg-white/5 px-2 py-1"
+                      >
+                        <span className="font-semibold text-white">
+                          Peer #{p.id} ({p.display_name})
+                        </span>
+                        <span>
+                          sig={st?.signalingState ?? "n/a"}
+                        </span>
+                        <span>
+                          ice={st?.iceConnectionState ?? "n/a"}
+                        </span>
+                        <span>
+                          state={st?.connectionState ?? peerStates[p.id] ?? "none"}
+                        </span>
+                        <span>
+                          turn={st ? (st.hasTurnServer ? "yes" : "no") : "n/a"}
+                        </span>
+                        <span>sender={st?.senderAudioTrack ?? "n/a"}</span>
+                        <span>remoteTrack={st?.remoteAudioTrack ?? "n/a"}</span>
+                        <span>
+                          sent={st?.bytesSent ?? "n/a"}B recv=
+                          {st?.bytesReceived ?? "n/a"}B
+                        </span>
+                        <span>
+                          inLvl=
+                          {st?.inboundAudioLevel !== null &&
+                          st?.inboundAudioLevel !== undefined
+                            ? st.inboundAudioLevel.toFixed(4)
+                            : "n/a"}
+                        </span>
+                        <span>
+                          micLvl=
+                          {st?.localMicLevel !== null &&
+                          st?.localMicLevel !== undefined
+                            ? st.localMicLevel.toFixed(4)
+                            : "n/a"}
+                        </span>
+                        <span>path={st?.transportType ?? "unknown"}</span>
+                        <span>
+                          audioPaused={String(audioPausedByPeer[p.id] ?? "n/a")}
+                        </span>
+                        <span className={playErr ? "text-red-300" : ""}>
+                          playErr={playErr ?? "none"}
+                        </span>
+                      </div>
+                    );
+                  })}
+              </div>
+            </div>
+          )}
+
+          {!hasHostControl && selfCanShare && !selfIsSharing && canScreenShare && (
+            <div
+              role="status"
+              className="mx-auto w-full max-w-2xl rounded-xl border border-emerald-400/30 bg-emerald-950/50 px-4 py-2 text-xs text-emerald-200"
+            >
+              Screen share approved — click <strong>Share</strong> below to
+              open the screen picker.
+            </div>
+          )}
+
+          {hasHostControl && pendingShareRequestIds.length > 0 && (
+            <div className="mx-auto w-full max-w-2xl space-y-2 rounded-xl border border-sky-400/30 bg-sky-950/40 px-4 py-3 text-xs text-sky-100">
+              {pendingShareRequestIds.map((reqId) => {
+                const requester = participants.find((p) => p.id === reqId);
+                if (!requester) return null;
+                return (
+                  <div
+                    key={reqId}
+                    className="flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <span>
+                      <strong className="font-semibold text-white">
+                        {requester.display_name}
+                      </strong>{" "}
+                      requested to share their screen.
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          sendShareControl({
+                            type: "share_approve",
+                            target_id: reqId,
+                          })
+                        }
+                        className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                      >
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          sendShareControl({
+                            type: "share_deny",
+                            target_id: reqId,
+                          })
+                        }
+                        className="rounded-lg bg-white/15 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/25"
+                      >
+                        Deny
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {whiteboardOpen && (
+            <WhiteboardPanel
+              strokes={whiteboardStrokes}
+              canEdit={hasHostControl}
+              onSendStrokes={(strokes) =>
+                sendShareControl({ type: "wb_strokes", strokes })
+              }
+              onUndo={() => sendShareControl({ type: "wb_undo" })}
+              onClear={() => sendShareControl({ type: "wb_clear" })}
+              onClose={() => sendShareControl({ type: "wb_close" })}
+            />
+          )}
+
+          {activeSharer && (
+            <div className="shrink-0 overflow-hidden rounded-2xl border border-white/15 bg-[#111111]">
+              <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-2 text-xs">
+                <span className="font-semibold text-sky-200">
+                  {activeSharer.id === roomSession?.participantId
+                    ? "You are sharing your screen"
+                    : `${activeSharer.display_name} is sharing their screen`}
+                </span>
+                {(activeSharer.id === roomSession?.participantId ||
+                  hasHostControl) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activeSharer.id === roomSession?.participantId) {
+                        stopLocalScreenShare(true);
+                      } else {
+                        sendShareControl({
+                          type: "share_revoke",
+                          target_id: activeSharer.id,
+                        });
+                      }
+                    }}
+                    className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-700"
+                  >
+                    Stop Sharing
+                  </button>
+                )}
+              </div>
+              <div className="flex h-80 w-full items-center justify-center bg-black sm:h-[420px]">
+                {sharerStream && sharerStream.getVideoTracks().length > 0 ? (
+                  <video
+                    ref={screenVideoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="h-full w-full object-contain"
+                  />
+                ) : (
+                  <span className="text-xs text-white/60">
+                    Connecting screen share...
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div
+            className={`grid flex-1 gap-2 sm:gap-3 ${
+              participants.length <= 1
+                ? "grid-cols-1"
+                : participants.length <= 4
+                  ? "grid-cols-1 sm:grid-cols-2"
+                  : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3"
+            }`}
+          >
+            {participants.map((p) => {
+              const isSelf = roomSession?.participantId === p.id;
+              const isPMainHost = p.is_host || p.user_id === meeting.host_id;
+              const roleLabel = isPMainHost
+                ? "Host"
+                : p.role === "cohost"
+                  ? "Co-Host"
+                  : undefined;
+              const tileStream = isSelf
+                ? localStream
+                : remoteStreams[p.id] ?? null;
+              const isSharing = sharerId === p.id;
+
+              return (
+                <VideoTile
+                  key={p.id}
+                  name={isSelf ? `${p.display_name} (You)` : p.display_name}
+                  roleLabel={roleLabel}
+                  isMuted={p.is_muted}
+                  isVideoOn={
+                    isSharing
+                      ? false
+                      : isSelf
+                        ? Boolean(videoOn && selfCanVideo)
+                        : p.is_video_on ?? true
+                  }
+                  stream={tileStream}
+                  isLocal={isSelf}
+                  connectionState={isSelf ? undefined : peerStates[p.id]}
+                  onAudioBlocked={() => setAudioBlocked(true)}
+                  onAudioPlayError={(err) => {
+                    setPlayErrors((prev) => {
+                      if (!err) {
+                        if (!(p.id in prev)) return prev;
+                        const next = { ...prev };
+                        delete next[p.id];
+                        return next;
+                      }
+                      if (prev[p.id] === err) return prev;
+                      return { ...prev, [p.id]: err };
+                    });
+                  }}
+                  onAudioPausedChange={
+                    isSelf
+                      ? undefined
+                      : (paused) => {
+                          setAudioPausedByPeer((prev) => {
+                            if (prev[p.id] === paused) return prev;
+                            return { ...prev, [p.id]: paused };
+                          });
+                        }
+                  }
+                />
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Slide-over Participants / Chat Panel */}
+        {activePanel !== null && (
+          <aside
+            aria-label="Room participants and chat"
+            className="flex w-full shrink-0 flex-col border-l border-white/10 bg-[#141414] p-4 sm:w-80 md:w-96"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-3">
+              <div className="flex items-center gap-1 rounded-xl bg-black/40 p-1">
+                <button
+                  type="button"
+                  onClick={() => setActivePanel("participants")}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    activePanel === "participants"
+                      ? "bg-[#0B5CFF] text-white"
+                      : "text-white/70 hover:text-white"
+                  }`}
+                >
+                  Participants ({participants.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActivePanel("chat")}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    activePanel === "chat"
+                      ? "bg-[#0B5CFF] text-white"
+                      : "text-white/70 hover:text-white"
+                  }`}
+                >
+                  Chat ({messages.length})
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setActivePanel(null)}
+                aria-label="Close panel"
+                className="rounded-lg px-2 py-1 text-xs text-white/65 hover:bg-white/10 hover:text-white"
+              >
+                ✕
+              </button>
+            </div>
+
+            {activePanel === "participants" && hasHostControl && (
+              <div className="mt-3 flex justify-end">
+                <button
+                  type="button"
+                  onClick={handleMuteAll}
+                  className="rounded-lg border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-white/20"
+                >
+                  Mute All
+                </button>
+              </div>
+            )}
+
+            {activePanel === "chat" ? (
+              <ChatPanel
+                messages={messages}
+                chatEnabled={chatEnabled}
+                selfCanChat={selfCanChat}
+                hasHostControl={hasHostControl}
+                onSendMessage={handleSendChatMessage}
+                onToggleGlobalChat={handleToggleGlobalChat}
+              />
+            ) : (
+              <ul className="mt-3 flex-1 space-y-2.5 overflow-y-auto">
+                {participants.map((p) => {
+                  const isSelf = roomSession?.participantId === p.id;
+                  const isParticipantHost =
+                    p.is_host || p.user_id === meeting.host_id;
+                  const isParticipantCohost =
+                    !isParticipantHost && p.role === "cohost";
+                  const pCanChat = p.can_chat ?? true;
+                  const pCanVideo = p.can_video ?? true;
+                  const pVideoOn = p.is_video_on ?? true;
+
+                  return (
+                    <li
+                      key={p.id}
+                      className="flex flex-col gap-2 rounded-xl border border-white/10 bg-black/35 p-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#0B5CFF] text-xs font-bold text-white">
+                            {getInitials(p.display_name)}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <p className="truncate text-xs font-semibold text-white">
+                                {p.display_name}
+                                {isSelf ? " (You)" : ""}
+                              </p>
+                              {isParticipantHost && (
+                                <span className="rounded bg-brand-orange/25 px-1.5 py-0.5 text-[10px] font-semibold text-orange-200">
+                                  Host
+                                </span>
+                              )}
+                              {isParticipantCohost && (
+                                <span className="rounded bg-[#0B5CFF]/30 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200">
+                                  Co-Host
+                                </span>
+                              )}
+                              {!pCanChat && (
+                                <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                                  Chat Off
+                                </span>
+                              )}
+                              {!pCanVideo && (
+                                <span className="rounded bg-red-500/20 px-1.5 py-0.5 text-[10px] font-medium text-red-200">
+                                  Cam Blocked
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[10px] text-white/55">
+                              {p.is_muted ? "Muted" : "Unmuted"} ·{" "}
+                              {pVideoOn ? "Cam On" : "Cam Off"}
+                            </p>
+                          </div>
+                        </div>
+
+                        {(isSelf || (hasHostControl && !isParticipantHost)) && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleParticipantMute(p.id)}
+                            className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                              p.is_muted
+                                ? "bg-red-500/20 text-red-200 hover:bg-red-500/35"
+                                : "bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/35"
+                            }`}
+                          >
+                            {p.is_muted ? "Unmute" : "Mute"}
+                          </button>
+                        )}
+                      </div>
+
+                      {hasHostControl && !isParticipantHost && !isSelf && (
+                        <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-white/10 pt-2">
+                          {pVideoOn && (
+                            <button
+                              type="button"
+                              onClick={() => handleTurnCamOff(p.id)}
+                              className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-white/85 hover:bg-white/15"
+                            >
+                              Turn Cam Off
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleToggleCamPermission(p.id)}
+                            className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-red-200 hover:bg-white/15"
+                          >
+                            {pCanVideo ? "Block Cam" : "Allow Cam"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleParticipantChat(p.id)}
+                            className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-amber-200 hover:bg-white/15"
+                          >
+                            {pCanChat ? "Disable chat" : "Enable chat"}
+                          </button>
+                          {isMainHost && !isParticipantCohost && (
+                            <button
+                              type="button"
+                              onClick={() => handleAssignCohost(p.id)}
+                              className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-sky-200 hover:bg-white/15"
+                            >
+                              Make Co-Host
+                            </button>
+                          )}
+                          {(sharerId === p.id ||
+                            allowedSharerIds.includes(p.id)) && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                sendShareControl({
+                                  type: "share_revoke",
+                                  target_id: p.id,
+                                })
+                              }
+                              className="rounded-lg border border-white/15 bg-white/8 px-2 py-1 text-[10px] font-semibold text-sky-200 hover:bg-white/15"
+                            >
+                              {sharerId === p.id ? "Stop Share" : "Revoke Share"}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveParticipant(p.id)}
+                            className="rounded-lg bg-red-600/80 px-2 py-1 text-[10px] font-semibold text-white hover:bg-red-600"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </aside>
+        )}
+      </main>
+
+      {/* Zoom-style Bottom Control Bar (icon above label) */}
+      <footer className="relative z-30 border-t border-white/10 bg-[#111111] px-2 py-2 sm:px-4">
+        <div className="mx-auto flex max-w-3xl items-center justify-around gap-1 sm:justify-center sm:gap-5">
+          {roomSession && (
+            <button
+              type="button"
+              onClick={handleToggleSelfMute}
+              className="flex flex-col items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-medium text-white/85 transition-colors hover:bg-white/10"
+            >
+              {micOn ? (
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z" stroke="currentColor" strokeWidth="1.8" />
+                  <path d="M19 11a7 7 0 0 1-14 0M12 18v4M8 22h8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                </svg>
+              ) : (
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" className="text-red-500" aria-hidden="true">
+                  <path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z" stroke="currentColor" strokeWidth="1.8" />
+                  <path d="M19 11a7 7 0 0 1-14 0M12 18v4M3 3l18 18" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                </svg>
+              )}
+              <span className={!micOn ? "text-red-400" : ""}>
+                {micOn ? "Mute" : "Unmute"}
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={!selfCanVideo}
+            onClick={handleToggleSelfVideo}
+            className="flex flex-col items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-medium text-white/85 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {videoOn ? (
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect x="2" y="6" width="14" height="12" rx="2.5" stroke="currentColor" strokeWidth="1.8" />
+                <path d="M16 10l6-3.5v11L16 14v-4Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+              </svg>
+            ) : (
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" className="text-red-500" aria-hidden="true">
+                <rect x="2" y="6" width="14" height="12" rx="2.5" stroke="currentColor" strokeWidth="1.8" />
+                <path d="M16 10l6-3.5v11L16 14v-4ZM3 3l18 18" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            )}
+            <span className={!videoOn ? "text-red-400" : ""}>
+              {selfCanVideo
+                ? videoOn
+                  ? "Stop video"
+                  : "Start video"
+                : "Cam blocked"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setActivePanel((p) => (p === "chat" ? null : "chat"))
+            }
+            className={`flex flex-col items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-medium transition-colors hover:bg-white/10 ${
+              activePanel === "chat" ? "text-[#38bdf8]" : "text-white/85"
+            }`}
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10Z"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <span>Chat</span>
+          </button>
+
+          {!canScreenShare ? (
+            <button
+              type="button"
+              onClick={() =>
+                setControlError(
+                  "Screen sharing is not supported on this browser (common on phone browsers). You can still view shared screens."
+                )
+              }
+              title="Screen sharing not supported on this browser — you can still view"
+              className="flex flex-col items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-medium text-white/45 transition-colors hover:bg-white/10"
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="14" rx="2" stroke="currentColor" strokeWidth="1.8" />
+                <path d="M8 21h8M12 17v4" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+              </svg>
+              <span>Share</span>
+            </button>
+          ) : selfIsSharing ? (
+            <button
+              type="button"
+              onClick={() => stopLocalScreenShare(true)}
+              className="flex flex-col items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-medium text-emerald-400 transition-colors hover:bg-white/10"
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="14" rx="2" stroke="currentColor" strokeWidth="1.8" />
+                <path d="M8 21h8M12 17v4M12 13V7m0 0l-3 3m3-3l3 3" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              <span>Stop share</span>
+            </button>
+          ) : selfCanShare ? (
+            <button
+              type="button"
+              onClick={handleStartScreenShare}
+              className="flex flex-col items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-medium text-emerald-400 transition-colors hover:bg-white/10"
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="14" rx="2" stroke="currentColor" strokeWidth="1.8" />
+                <path d="M8 21h8M12 17v4M12 13V7m0 0l-3 3m3-3l3 3" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              <span>Share</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={selfShareRequested}
+              onClick={() => sendShareControl({ type: "share_request" })}
+              className="flex flex-col items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-medium text-white/85 transition-colors hover:bg-white/10 disabled:opacity-50"
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="14" rx="2" stroke="currentColor" strokeWidth="1.8" />
+                <path d="M8 21h8M12 17v4" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+              </svg>
+              <span>{selfShareRequested ? "Requested" : "Share"}</span>
+            </button>
+          )}
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setMoreOpen((m) => !m)}
+              className="flex flex-col items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-medium text-white/85 transition-colors hover:bg-white/10"
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <circle cx="5" cy="12" r="2" />
+                <circle cx="12" cy="12" r="2" />
+                <circle cx="19" cy="12" r="2" />
+              </svg>
+              <span>More</span>
+            </button>
+
+            {moreOpen && (
+              <div className="absolute bottom-14 right-0 z-40 w-52 rounded-xl border border-white/15 bg-[#1b1b1b] p-1.5 text-xs shadow-2xl">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActivePanel((p) =>
+                      p === "participants" ? null : "participants"
+                    );
+                    setMoreOpen(false);
+                  }}
+                  className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-white/90 hover:bg-white/10"
+                >
+                  <span>Participants</span>
+                  <span className="text-white/55">{participants.length}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleCopyInvite();
+                    setMoreOpen(false);
+                  }}
+                  className="flex w-full rounded-lg px-3 py-2 text-left text-white/90 hover:bg-white/10"
+                >
+                  {copied ? "Invite Link Copied" : "Copy Invite Link"}
+                </button>
+                {hasHostControl && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sendShareControl({
+                          type: whiteboardOpen ? "wb_close" : "wb_open",
+                        });
+                        setMoreOpen(false);
+                      }}
+                      className="flex w-full rounded-lg px-3 py-2 text-left text-white/90 hover:bg-white/10"
+                    >
+                      {whiteboardOpen ? "Close Whiteboard" : "Open Whiteboard"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleMuteAll();
+                        setMoreOpen(false);
+                      }}
+                      className="flex w-full rounded-lg px-3 py-2 text-left text-white/90 hover:bg-white/10"
+                    >
+                      Mute All
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
 
           {canEndForAll ? (
             <button
               type="button"
               disabled={ending}
               onClick={handleEndForAll}
-              className="rounded-full bg-red-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-60"
+              className="flex flex-col items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-medium text-white/90 transition-colors hover:bg-white/10 disabled:opacity-60"
             >
-              {ending ? "Ending..." : "End Meeting for All"}
+              <span className="flex h-6 w-8 items-center justify-center rounded-lg border-2 border-red-500 text-red-500">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
+                </svg>
+              </span>
+              <span className="text-red-400">{ending ? "Ending" : "End"}</span>
             </button>
           ) : (
             <button
               type="button"
               onClick={handleLeave}
-              className="rounded-full bg-red-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-red-700"
+              className="flex flex-col items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-medium text-white/90 transition-colors hover:bg-white/10"
             >
-              Leave
+              <span className="flex h-6 w-8 items-center justify-center rounded-lg border-2 border-red-500 text-red-500">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
+                </svg>
+              </span>
+              <span className="text-red-400">Leave</span>
             </button>
           )}
         </div>

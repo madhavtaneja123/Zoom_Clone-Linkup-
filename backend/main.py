@@ -2,8 +2,9 @@ import json
 import os
 import re
 import secrets
+import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import (
     Depends,
@@ -11,100 +12,75 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
+    Request,
     WebSocket,
     WebSocketDisconnect,
     status,
 )
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select, text
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
+from backend.auth import (
+    create_access_token,
+    enforce_auth_rate_limit,
+    get_auth_secret,
+    hash_password,
+    verify_password,
+)
 from backend.database import Base, SessionLocal, engine, get_db
-from backend.deps import get_current_user
-from backend.ice import get_ice_servers
-from backend.models import ChatMessage, Meeting, Participant, User
+from backend.deps import get_current_session_and_user, get_current_user
+from backend.ice import get_ice_servers, is_turn_configured
+from backend.models import AuthSession, ChatMessage, Meeting, Participant, User
 from backend.schemas import (
+    AuthResponse,
     ChatMessageCreate,
     ChatMessageOut,
     InstantMeetingCreate,
     JoinMeetingRequest,
+    LoginRequest,
     MeetingDetailOut,
     MeetingOut,
     ParticipantOut,
     RoomSessionOut,
     ScheduledMeetingCreate,
+    SignupRequest,
     UserOut,
 )
-from backend.seed import seed_mock_data
+from backend.seed import seed_sample_data
 from backend.tokens import create_room_token, verify_room_token
 from backend.ws import manager
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Initialize database tables and seed idempotent mock data on startup."""
+    """Verify required secrets, create fresh SQLite schema, and optionally seed empty DB."""
+    get_auth_secret()
+    print(f"TURN configured: {'yes' if is_turn_configured() else 'no'}", flush=True)
     Base.metadata.create_all(bind=engine)
-    with engine.begin() as conn:
-        p_cols = [
-            row[1]
-            for row in conn.execute(text("PRAGMA table_info(participants)")).fetchall()
-        ]
-        if "is_removed" not in p_cols:
-            conn.execute(
-                text(
-                    "ALTER TABLE participants ADD COLUMN is_removed BOOLEAN NOT NULL DEFAULT 0"
-                )
-            )
-        if "can_chat" not in p_cols:
-            conn.execute(
-                text(
-                    "ALTER TABLE participants ADD COLUMN can_chat BOOLEAN NOT NULL DEFAULT 1"
-                )
-            )
-        if "is_video_on" not in p_cols:
-            conn.execute(
-                text(
-                    "ALTER TABLE participants ADD COLUMN is_video_on BOOLEAN NOT NULL DEFAULT 1"
-                )
-            )
-        if "can_video" not in p_cols:
-            conn.execute(
-                text(
-                    "ALTER TABLE participants ADD COLUMN can_video BOOLEAN NOT NULL DEFAULT 1"
-                )
-            )
-        m_cols = [
-            row[1]
-            for row in conn.execute(text("PRAGMA table_info(meetings)")).fetchall()
-        ]
-        if "chat_enabled" not in m_cols:
-            conn.execute(
-                text(
-                    "ALTER TABLE meetings ADD COLUMN chat_enabled BOOLEAN NOT NULL DEFAULT 1"
-                )
-            )
-    db = SessionLocal()
-    try:
-        seed_mock_data(db)
-    finally:
-        db.close()
+    if os.environ.get("SEED_DATA", "").strip().lower() == "true":
+        db = SessionLocal()
+        try:
+            seed_sample_data(db)
+        finally:
+            db.close()
     yield
 
 
 app = FastAPI(
     title="LINKUP API",
     description="Backend API for LINKUP video conferencing platform",
-    version="0.4.0",
+    version="1.0.0",
     lifespan=lifespan,
 )
+
 
 def _parse_allowed_origins() -> list[str]:
     raw = os.environ.get(
         "CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
     )
-    origins = {
-        o.strip().rstrip("/") for o in raw.split(",") if o.strip()
-    }
+    origins = {o.strip().rstrip("/") for o in raw.split(",") if o.strip()}
     origins.update({"http://localhost:3000", "http://127.0.0.1:3000"})
     return sorted(origins)
 
@@ -135,7 +111,7 @@ def _generate_unique_meeting_code(db: Session) -> str:
     """Generate a unique 11-digit numeric meeting code."""
     for _ in range(10):
         code = str(secrets.randbelow(90_000_000_000) + 10_000_000_000)
-        exists = db.scalar(select(Meeting.id).where(Meeting.meeting_code == code))
+        exists = db.scalar(select(Meeting.id).where(Meeting.code == code))
         if exists is None:
             return code
     raise HTTPException(
@@ -148,86 +124,57 @@ def _active_participants(meeting: Meeting) -> list[Participant]:
     return [
         p
         for p in meeting.participants
-        if p.left_at is None and not p.is_removed
+        if p.left_at is None and p.removed_at is None
     ]
 
 
-def _acting_host_participant(meeting: Meeting) -> Participant | None:
-    """Return the main host if active, otherwise the active co-host if present."""
-    active = _active_participants(meeting)
-    main_host = next(
-        (p for p in active if p.user_id == meeting.host_id and p.role == "host"),
-        None,
+def _effective_role(meeting: Meeting, participant: Participant) -> str:
+    return "host" if participant.user_id == meeting.host_id else participant.role
+
+
+def _to_participant_out(participant: Participant, meeting: Meeting) -> ParticipantOut:
+    is_host = participant.user_id == meeting.host_id
+    return ParticipantOut(
+        id=participant.id,
+        meeting_id=participant.meeting_id,
+        user_id=participant.user_id,
+        display_name=participant.user.name if participant.user else "User",
+        role=participant.role,
+        is_host=is_host,
+        is_muted=participant.is_muted,
+        is_video_on=participant.is_video_on,
+        can_video=participant.can_video,
+        is_removed=participant.removed_at is not None,
+        can_chat=participant.can_chat,
+        joined_at=participant.joined_at,
+        left_at=participant.left_at,
+        removed_at=participant.removed_at,
     )
-    if main_host is not None:
-        return main_host
-    return next((p for p in active if p.role == "cohost"), None)
 
 
-def _authorize_host_action(
-    db: Session,
-    meeting: Meeting,
-    x_room_token: str | None,
-    current_user: User | None = None,
-) -> Participant | None:
-    """Verify host or acting-cohost authority via signed token role (or demo host)."""
-    acting_host = _acting_host_participant(meeting)
-    if x_room_token:
-        try:
-            claims = verify_room_token(x_room_token)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
-            ) from exc
-
-        if claims.get("meeting_code") != meeting.meeting_code:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Token does not match this meeting.",
-            )
-
-        actor = db.get(Participant, claims.get("participant_id"))
-        if actor is None or actor.is_removed or actor.left_at is not None:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Participant is no longer active in this meeting.",
-            )
-
-        token_role = claims.get("role")
-        if token_role == "host" and actor.role == "host":
-            return actor
-        if (
-            token_role == "cohost"
-            and actor.role == "cohost"
-            and acting_host is not None
-            and acting_host.id == actor.id
-        ):
-            return actor
-
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Host permission required for this action.",
-        )
-
-    if current_user is not None and meeting.host_id == current_user.id:
-        return acting_host
-
-    raise HTTPException(
-        status_code=status.HTTP_403_FORBIDDEN,
-        detail="Host permission required for this action.",
+def _to_chat_out(msg: ChatMessage, meeting: Meeting) -> ChatMessageOut:
+    p = msg.participant
+    sender_name = p.user.name if p and p.user else "User"
+    sender_role = _effective_role(meeting, p) if p else "participant"
+    return ChatMessageOut(
+        id=msg.id,
+        meeting_id=msg.meeting_id,
+        participant_id=msg.participant_id,
+        sender_name=sender_name,
+        sender_role=sender_role,
+        body=msg.body,
+        created_at=msg.created_at,
     )
 
 
 def _to_meeting_out(meeting: Meeting) -> MeetingOut:
-    """Convert an ORM Meeting with loaded host & participants into MeetingOut."""
     active = _active_participants(meeting)
     return MeetingOut(
         id=meeting.id,
-        meeting_code=meeting.meeting_code,
+        meeting_code=meeting.code,
         host_id=meeting.host_id,
         title=meeting.title,
         description=meeting.description,
-        type=meeting.type,
         status=meeting.status,
         scheduled_start=meeting.scheduled_start,
         duration_minutes=meeting.duration_minutes,
@@ -248,8 +195,8 @@ def _to_meeting_detail_out(
     sorted_msgs = sorted(meeting.messages, key=lambda m: m.created_at)
     return MeetingDetailOut(
         **base.model_dump(),
-        participants=[ParticipantOut.model_validate(p) for p in active],
-        messages=[ChatMessageOut.model_validate(m) for m in sorted_msgs],
+        participants=[_to_participant_out(p, meeting) for p in active],
+        messages=[_to_chat_out(m, meeting) for m in sorted_msgs],
         host_token=host_token,
     )
 
@@ -260,10 +207,12 @@ def _load_meeting_or_404(db: Session, meeting_code: str) -> Meeting:
         select(Meeting)
         .options(
             joinedload(Meeting.host),
-            joinedload(Meeting.participants),
-            joinedload(Meeting.messages),
+            joinedload(Meeting.participants).joinedload(Participant.user),
+            joinedload(Meeting.messages)
+            .joinedload(ChatMessage.participant)
+            .joinedload(Participant.user),
         )
-        .where(Meeting.meeting_code == normalized)
+        .where(Meeting.code == normalized)
     )
     meeting = db.scalars(stmt).unique().first()
     if meeting is None:
@@ -274,27 +223,83 @@ def _load_meeting_or_404(db: Session, meeting_code: str) -> Meeting:
     return meeting
 
 
+def _authorize_moderator(
+    db: Session,
+    meeting: Meeting,
+    x_room_token: str | None,
+    current_user: User,
+    *,
+    require_host: bool = False,
+) -> Participant | None:
+    """Enforce host-only or host/co-host rights server-side."""
+    is_host = meeting.host_id == current_user.id
+    active_self = next(
+        (p for p in _active_participants(meeting) if p.user_id == current_user.id),
+        None,
+    )
+    is_cohost = active_self is not None and active_self.role == "cohost"
+
+    if require_host and not is_host:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the meeting host can perform this action.",
+        )
+    if not is_host and not is_cohost:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Host or co-host permission required for this action.",
+        )
+
+    if x_room_token:
+        try:
+            claims = verify_room_token(x_room_token)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
+            ) from exc
+        if claims.get("meeting_code") != meeting.code:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Token does not match this meeting.",
+            )
+        actor = db.get(Participant, claims.get("participant_id"))
+        if (
+            actor is None
+            or actor.meeting_id != meeting.id
+            or actor.removed_at is not None
+            or actor.left_at is not None
+            or actor.user_id != current_user.id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Participant is no longer active in this meeting.",
+            )
+        return actor
+
+    return active_self
+
+
 async def _broadcast_participants(db: Session, meeting_code: str) -> None:
     """Query active participants and broadcast them to all WS clients in room."""
     stmt = (
         select(Meeting)
-        .options(joinedload(Meeting.participants))
-        .where(Meeting.meeting_code == meeting_code)
+        .options(joinedload(Meeting.participants).joinedload(Participant.user))
+        .where(Meeting.code == meeting_code)
     )
     meeting = db.scalars(stmt).unique().first()
     if meeting is None:
         return
     active = _active_participants(meeting)
-    acting = _acting_host_participant(meeting)
+    host_p = next((p for p in active if p.user_id == meeting.host_id), None)
     serialized = [
-        ParticipantOut.model_validate(p).model_dump(mode="json") for p in active
+        _to_participant_out(p, meeting).model_dump(mode="json") for p in active
     ]
     await manager.broadcast(
         meeting_code,
         {
             "type": "participants_update",
             "participants": serialized,
-            "acting_host_id": acting.id if acting else None,
+            "acting_host_id": host_p.id if host_p else None,
             "connected_ids": manager.connected_ids(meeting_code),
         },
     )
@@ -306,32 +311,129 @@ def health_check() -> dict[str, str]:
     return {"status": "ok", "service": "linkup-backend"}
 
 
+@app.post("/auth/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+def signup(
+    payload: SignupRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> AuthResponse:
+    """Register a new user with Argon2 password hash and issue a session JWT."""
+    enforce_auth_rate_limit(request, "signup")
+
+    existing = db.scalar(
+        select(User).where(func.lower(User.email) == payload.email.strip().lower())
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists.",
+        )
+
+    user = User(
+        name=payload.name,
+        email=payload.email,
+        password_hash=hash_password(payload.password),
+    )
+    db.add(user)
+    db.flush()
+
+    expires_at = datetime.now(timezone.utc) + timedelta(days=7)
+    auth_session = AuthSession(user_id=user.id, expires_at=expires_at)
+    db.add(auth_session)
+    db.commit()
+    db.refresh(user)
+
+    token, exp = create_access_token(user_id=user.id, session_id=auth_session.id)
+    return AuthResponse(
+        access_token=token,
+        expires_at=exp,
+        user=UserOut.model_validate(user),
+    )
+
+
+@app.post("/auth/login", response_model=AuthResponse)
+def login(
+    payload: LoginRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> AuthResponse:
+    """Authenticate email/password and issue a session-backed JWT."""
+    enforce_auth_rate_limit(request, "login")
+
+    user = db.scalar(
+        select(User).where(func.lower(User.email) == payload.email.strip().lower())
+    )
+    if user is None or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password.",
+        )
+
+    expires_at = datetime.now(timezone.utc) + timedelta(days=7)
+    auth_session = AuthSession(user_id=user.id, expires_at=expires_at)
+    db.add(auth_session)
+    db.commit()
+
+    token, exp = create_access_token(user_id=user.id, session_id=auth_session.id)
+    return AuthResponse(
+        access_token=token,
+        expires_at=exp,
+        user=UserOut.model_validate(user),
+    )
+
+
+@app.post("/auth/logout")
+def logout(
+    pair: tuple[AuthSession, User] = Depends(get_current_session_and_user),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Revoke the current session so its JWT can no longer be used."""
+    auth_session, _ = pair
+    auth_session.revoked_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"status": "logged_out"}
+
+
+@app.get("/auth/me", response_model=UserOut)
 @app.get("/me", response_model=UserOut)
 def read_current_user(current_user: User = Depends(get_current_user)) -> UserOut:
-    """Return the currently active demo user."""
+    """Return the currently authenticated user."""
     return UserOut.model_validate(current_user)
 
 
+def _my_meetings_filter(user_id: str):
+    return or_(
+        Meeting.host_id == user_id,
+        Meeting.participants.any(Participant.user_id == user_id),
+    )
+
+
 @app.get("/meetings/live", response_model=list[MeetingOut])
-def list_live_meetings(db: Session = Depends(get_db)) -> list[MeetingOut]:
-    """Return all currently live meetings ordered by most recently started."""
+def list_live_meetings(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list[MeetingOut]:
+    """Return currently live meetings hosted or joined by the current user."""
     stmt = (
         select(Meeting)
         .options(joinedload(Meeting.host), joinedload(Meeting.participants))
-        .where(Meeting.status == "live")
-        .order_by(Meeting.started_at.desc())
+        .where(Meeting.status == "live", _my_meetings_filter(current_user.id))
+        .order_by(Meeting.started_at.desc().nulls_last())
     )
     meetings = db.scalars(stmt).unique().all()
     return [_to_meeting_out(m) for m in meetings]
 
 
 @app.get("/meetings/upcoming", response_model=list[MeetingOut])
-def list_upcoming_meetings(db: Session = Depends(get_db)) -> list[MeetingOut]:
-    """Return scheduled upcoming meetings ordered by scheduled start time."""
+def list_upcoming_meetings(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list[MeetingOut]:
+    """Return scheduled upcoming meetings hosted or joined by the current user."""
     stmt = (
         select(Meeting)
         .options(joinedload(Meeting.host), joinedload(Meeting.participants))
-        .where(Meeting.status == "scheduled")
+        .where(Meeting.status == "scheduled", _my_meetings_filter(current_user.id))
         .order_by(Meeting.scheduled_start.asc())
     )
     meetings = db.scalars(stmt).unique().all()
@@ -339,13 +441,16 @@ def list_upcoming_meetings(db: Session = Depends(get_db)) -> list[MeetingOut]:
 
 
 @app.get("/meetings/recent", response_model=list[MeetingOut])
-def list_recent_meetings(db: Session = Depends(get_db)) -> list[MeetingOut]:
-    """Return ended meetings ordered by most recently ended."""
+def list_recent_meetings(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list[MeetingOut]:
+    """Return ended meetings hosted or joined by the current user."""
     stmt = (
         select(Meeting)
         .options(joinedload(Meeting.host), joinedload(Meeting.participants))
-        .where(Meeting.status == "ended")
-        .order_by(Meeting.ended_at.desc())
+        .where(Meeting.status == "ended", _my_meetings_filter(current_user.id))
+        .order_by(Meeting.ended_at.desc().nulls_last())
     )
     meetings = db.scalars(stmt).unique().all()
     return [_to_meeting_out(m) for m in meetings]
@@ -378,11 +483,10 @@ def create_instant_meeting(
     video_on = payload.video_on if payload else True
 
     meeting = Meeting(
-        meeting_code=_generate_unique_meeting_code(db),
+        code=_generate_unique_meeting_code(db),
         host_id=current_user.id,
         title=title,
         description=description,
-        type="instant",
         status="live",
         scheduled_start=None,
         duration_minutes=duration,
@@ -395,23 +499,22 @@ def create_instant_meeting(
     host_participant = Participant(
         meeting_id=meeting.id,
         user_id=current_user.id,
-        display_name=current_user.name,
-        role="host",
+        role="participant",
         is_muted=not mic_on,
         is_video_on=video_on,
         can_video=True,
-        is_mock=False,
         joined_at=now,
     )
     db.add(host_participant)
     db.commit()
 
-    created = _load_meeting_or_404(db, meeting.meeting_code)
+    created = _load_meeting_or_404(db, meeting.code)
     host_token = create_room_token(
-        meeting_code=created.meeting_code,
+        meeting_code=created.code,
         participant_id=host_participant.id,
-        display_name=host_participant.display_name,
+        display_name=current_user.name,
         role="host",
+        user_id=current_user.id,
     )
     return _to_meeting_detail_out(created, host_token=host_token)
 
@@ -428,11 +531,10 @@ def create_scheduled_meeting(
 ) -> MeetingOut:
     """Schedule a future meeting stored in UTC."""
     meeting = Meeting(
-        meeting_code=_generate_unique_meeting_code(db),
+        code=_generate_unique_meeting_code(db),
         host_id=current_user.id,
         title=payload.title,
         description=payload.description.strip() if payload.description else None,
-        type="scheduled",
         status="scheduled",
         scheduled_start=payload.scheduled_start,
         duration_minutes=payload.duration_minutes,
@@ -442,18 +544,19 @@ def create_scheduled_meeting(
     db.add(meeting)
     db.commit()
 
-    created = _load_meeting_or_404(db, meeting.meeting_code)
+    created = _load_meeting_or_404(db, meeting.code)
     return _to_meeting_out(created)
 
 
 @app.post("/meetings/{meeting_code}/join", response_model=RoomSessionOut)
-async def join_meeting_as_guest(
+async def join_meeting(
     meeting_code: str,
     payload: JoinMeetingRequest,
     x_room_token: str | None = Header(default=None),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> RoomSessionOut:
-    """Join a meeting as a guest with a display name and receive a signed token."""
+    """Join a meeting as an authenticated user (one participant row per user per meeting)."""
     meeting = _load_meeting_or_404(db, meeting_code)
     if meeting.status == "ended":
         raise HTTPException(
@@ -461,45 +564,42 @@ async def join_meeting_as_guest(
             detail="This meeting has already ended.",
         )
 
-    if len(_active_participants(meeting)) >= 50 and not x_room_token:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Meeting is full (maximum 50 participants).",
+    now = datetime.now(timezone.utc)
+    is_host_user = meeting.host_id == current_user.id
+    if is_host_user and meeting.status == "scheduled":
+        meeting.status = "live"
+        meeting.started_at = now
+
+    participant = db.scalar(
+        select(Participant).where(
+            Participant.meeting_id == meeting.id,
+            Participant.user_id == current_user.id,
         )
+    )
 
-    participant: Participant | None = None
-    if x_room_token:
-        try:
-            claims = verify_room_token(x_room_token)
-            if claims.get("meeting_code") == meeting.meeting_code:
-                existing = db.get(Participant, claims.get("participant_id"))
-                if existing and existing.meeting_id == meeting.id:
-                    if existing.is_removed:
-                        raise HTTPException(
-                            status_code=status.HTTP_403_FORBIDDEN,
-                            detail="You were removed from this meeting and cannot reconnect with this token.",
-                        )
-                    existing.display_name = payload.display_name
-                    existing.is_muted = not payload.mic_on
-                    existing.is_video_on = payload.video_on and existing.can_video
-                    existing.left_at = None
-                    participant = existing
-        except HTTPException:
-            raise
-        except ValueError:
-            participant = None
-
-    if participant is None:
+    if participant is not None:
+        if participant.removed_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You were removed from this meeting and cannot rejoin.",
+            )
+        participant.is_muted = not payload.mic_on
+        participant.is_video_on = payload.video_on and participant.can_video
+        participant.left_at = None
+    else:
+        if len(_active_participants(meeting)) >= 50 and not x_room_token:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Meeting is full (maximum 50 participants).",
+            )
         participant = Participant(
             meeting_id=meeting.id,
-            user_id=None,
-            display_name=payload.display_name,
+            user_id=current_user.id,
             role="participant",
             is_muted=not payload.mic_on,
             is_video_on=payload.video_on,
             can_video=True,
-            is_mock=False,
-            joined_at=datetime.now(timezone.utc),
+            joined_at=now,
         )
         db.add(participant)
 
@@ -507,17 +607,18 @@ async def join_meeting_as_guest(
     db.refresh(participant)
 
     token = create_room_token(
-        meeting_code=meeting.meeting_code,
+        meeting_code=meeting.code,
         participant_id=participant.id,
-        display_name=participant.display_name,
-        role=participant.role,
+        display_name=current_user.name,
+        role=_effective_role(meeting, participant),
+        user_id=current_user.id,
     )
-    await _broadcast_participants(db, meeting.meeting_code)
+    await _broadcast_participants(db, meeting.code)
 
-    refreshed = _load_meeting_or_404(db, meeting.meeting_code)
+    refreshed = _load_meeting_or_404(db, meeting.code)
     return RoomSessionOut(
         meeting=_to_meeting_detail_out(refreshed),
-        participant=ParticipantOut.model_validate(participant),
+        participant=_to_participant_out(participant, refreshed),
         token=token,
     )
 
@@ -529,7 +630,7 @@ async def issue_host_token(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> RoomSessionOut:
-    """Issue or reuse a signed host token for the meeting's host."""
+    """Issue or reuse a signed host token for the meeting's host_id."""
     meeting = _load_meeting_or_404(db, meeting_code)
     if meeting.host_id != current_user.id:
         raise HTTPException(
@@ -553,22 +654,18 @@ async def issue_host_token(
         meeting.status = "live"
         meeting.started_at = now
 
-    host_participant = next(
-        (
-            p
-            for p in meeting.participants
-            if p.user_id == current_user.id and p.role == "host"
-        ),
-        None,
+    host_participant = db.scalar(
+        select(Participant).where(
+            Participant.meeting_id == meeting.id,
+            Participant.user_id == current_user.id,
+        )
     )
     if host_participant is None:
         host_participant = Participant(
             meeting_id=meeting.id,
             user_id=current_user.id,
-            display_name=current_user.name,
-            role="host",
+            role="participant",
             is_muted=False,
-            is_mock=False,
             joined_at=now,
         )
         db.add(host_participant)
@@ -579,17 +676,18 @@ async def issue_host_token(
     db.refresh(host_participant)
 
     token = create_room_token(
-        meeting_code=meeting.meeting_code,
+        meeting_code=meeting.code,
         participant_id=host_participant.id,
-        display_name=host_participant.display_name,
+        display_name=current_user.name,
         role="host",
+        user_id=current_user.id,
     )
-    await _broadcast_participants(db, meeting.meeting_code)
+    await _broadcast_participants(db, meeting.code)
 
-    refreshed = _load_meeting_or_404(db, meeting.meeting_code)
+    refreshed = _load_meeting_or_404(db, meeting.code)
     return RoomSessionOut(
         meeting=_to_meeting_detail_out(refreshed),
-        participant=ParticipantOut.model_validate(host_participant),
+        participant=_to_participant_out(host_participant, refreshed),
         token=token,
     )
 
@@ -599,6 +697,7 @@ async def leave_meeting(
     meeting_code: str,
     x_room_token: str | None = Header(default=None),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> dict[str, str]:
     """Mark a participant as left using their signed room token and broadcast."""
     normalized = _normalize_and_validate_code(meeting_code)
@@ -621,6 +720,11 @@ async def leave_meeting(
         )
 
     participant = db.get(Participant, claims.get("participant_id"))
+    if participant and participant.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Token does not belong to the signed-in user.",
+        )
     if participant and participant.left_at is None:
         participant.left_at = datetime.now(timezone.utc)
         db.commit()
@@ -636,9 +740,10 @@ def refresh_room_token(
     meeting_code: str,
     x_room_token: str | None = Header(default=None),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> dict[str, str]:
     """Re-issue a signed token reflecting the participant's latest DB role."""
-    normalized = _normalize_and_validate_code(meeting_code)
+    meeting = _load_meeting_or_404(db, meeting_code)
     if not x_room_token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing room token."
@@ -650,36 +755,47 @@ def refresh_room_token(
             status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
         ) from exc
 
-    if claims.get("meeting_code") != normalized:
+    if claims.get("meeting_code") != meeting.code:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Token does not match this meeting.",
         )
 
     participant = db.get(Participant, claims.get("participant_id"))
-    if participant is None or participant.is_removed:
+    if (
+        participant is None
+        or participant.meeting_id != meeting.id
+        or participant.removed_at is not None
+        or participant.user_id != current_user.id
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were removed from this meeting.",
         )
 
+    role = _effective_role(meeting, participant)
     new_token = create_room_token(
-        meeting_code=normalized,
+        meeting_code=meeting.code,
         participant_id=participant.id,
-        display_name=participant.display_name,
-        role=participant.role,
+        display_name=current_user.name,
+        role=role,
+        user_id=current_user.id,
     )
-    return {"token": new_token, "role": participant.role}
+    return {"token": new_token, "role": role}
 
 
-@app.post("/meetings/{meeting_code}/participants/{participant_id}/mute", response_model=ParticipantOut)
+@app.post(
+    "/meetings/{meeting_code}/participants/{participant_id}/mute",
+    response_model=ParticipantOut,
+)
 async def toggle_participant_mute(
     meeting_code: str,
     participant_id: int,
     x_room_token: str | None = Header(default=None),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> ParticipantOut:
-    """Allow any active participant in the room to toggle mute on a participant."""
+    """Allow self-mute or host/co-host muting of other non-host participants."""
     meeting = _load_meeting_or_404(db, meeting_code)
     if meeting.status == "ended":
         raise HTTPException(
@@ -687,35 +803,11 @@ async def toggle_participant_mute(
             detail="Cannot modify participants in an ended meeting.",
         )
 
-    is_acting_host = False
-    actor_id: int | None = None
-    if x_room_token:
-        try:
-            claims = verify_room_token(x_room_token)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
-            ) from exc
-        if claims.get("meeting_code") != meeting.meeting_code:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Token does not match this meeting.",
-            )
-        actor = db.get(Participant, claims.get("participant_id"))
-        if actor is None or actor.is_removed:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You were removed from this meeting.",
-            )
-        actor_id = actor.id
-        acting_host = _acting_host_participant(meeting)
-        is_acting_host = acting_host is not None and acting_host.id == actor.id
-
     target = db.get(Participant, participant_id)
     if (
         target is None
         or target.meeting_id != meeting.id
-        or target.is_removed
+        or target.removed_at is not None
         or target.left_at is not None
     ):
         raise HTTPException(
@@ -723,13 +815,9 @@ async def toggle_participant_mute(
             detail="Active participant not found in this meeting.",
         )
 
-    if actor_id is not None and actor_id != target.id:
-        if not is_acting_host:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only the host can mute or unmute other participants.",
-            )
-        if target.role == "host" and target.user_id == meeting.host_id:
+    if target.user_id != current_user.id:
+        _authorize_moderator(db, meeting, x_room_token, current_user)
+        if target.user_id == meeting.host_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Participants cannot mute the meeting host.",
@@ -738,8 +826,8 @@ async def toggle_participant_mute(
     target.is_muted = not target.is_muted
     db.commit()
     db.refresh(target)
-    await _broadcast_participants(db, meeting.meeting_code)
-    return ParticipantOut.model_validate(target)
+    await _broadcast_participants(db, meeting.code)
+    return _to_participant_out(target, meeting)
 
 
 @app.post("/meetings/{meeting_code}/mute-all")
@@ -749,19 +837,19 @@ async def mute_all_participants(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, int]:
-    """Host-only (or acting co-host): mute all other active participants."""
+    """Host or co-host: mute all other active participants (excluding host)."""
     meeting = _load_meeting_or_404(db, meeting_code)
-    actor = _authorize_host_action(db, meeting, x_room_token, current_user)
+    actor = _authorize_moderator(db, meeting, x_room_token, current_user)
     actor_id = actor.id if actor else None
 
     muted_count = 0
     for p in _active_participants(meeting):
-        if p.id != actor_id and p.role != "host":
+        if p.id != actor_id and p.user_id != meeting.host_id:
             p.is_muted = True
             muted_count += 1
 
     db.commit()
-    await _broadcast_participants(db, meeting.meeting_code)
+    await _broadcast_participants(db, meeting.code)
     return {"muted_count": muted_count}
 
 
@@ -773,9 +861,9 @@ async def remove_participant(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, str]:
-    """Host-only (or acting co-host): remove a participant and block token reuse."""
+    """Host or co-host: remove a participant and block them from rejoining."""
     meeting = _load_meeting_or_404(db, meeting_code)
-    _authorize_host_action(db, meeting, x_room_token, current_user)
+    _authorize_moderator(db, meeting, x_room_token, current_user)
 
     target = db.get(Participant, participant_id)
     if target is None or target.meeting_id != meeting.id:
@@ -783,30 +871,32 @@ async def remove_participant(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Participant not found in this meeting.",
         )
-    if target.role == "host" and target.user_id == meeting.host_id:
+    if target.user_id == meeting.host_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot remove the meeting host.",
         )
 
-    target.is_removed = True
-    target.left_at = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    target.removed_at = now
+    target.left_at = now
     db.commit()
 
     await manager.broadcast(
-        meeting.meeting_code,
+        meeting.code,
         {"type": "participant_removed", "participant_id": target.id},
     )
-    await manager.close_participant(meeting.meeting_code, target.id)
-    if manager.clear_participant_share(meeting.meeting_code, target.id):
-        await manager.broadcast(
-            meeting.meeting_code, manager.get_share_state(meeting.meeting_code)
-        )
-    await _broadcast_participants(db, meeting.meeting_code)
+    await manager.close_participant(meeting.code, target.id)
+    if manager.clear_participant_share(meeting.code, target.id):
+        await manager.broadcast(meeting.code, manager.get_share_state(meeting.code))
+    await _broadcast_participants(db, meeting.code)
     return {"status": "removed"}
 
 
-@app.post("/meetings/{meeting_code}/participants/{participant_id}/cohost", response_model=ParticipantOut)
+@app.post(
+    "/meetings/{meeting_code}/participants/{participant_id}/cohost",
+    response_model=ParticipantOut,
+)
 async def assign_cohost(
     meeting_code: str,
     participant_id: int,
@@ -814,48 +904,27 @@ async def assign_cohost(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> ParticipantOut:
-    """Main host only: assign one active participant as co-host."""
+    """Host only: assign an active participant as co-host."""
     meeting = _load_meeting_or_404(db, meeting_code)
-
-    if x_room_token:
-        try:
-            claims = verify_room_token(x_room_token)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
-            ) from exc
-        if (
-            claims.get("meeting_code") != meeting.meeting_code
-            or claims.get("role") != "host"
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only the main host can assign a co-host.",
-            )
-    elif meeting.host_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only the main host can assign a co-host.",
-        )
+    _authorize_moderator(db, meeting, x_room_token, current_user, require_host=True)
 
     target = db.get(Participant, participant_id)
     if (
         target is None
         or target.meeting_id != meeting.id
-        or target.is_removed
+        or target.removed_at is not None
         or target.left_at is not None
     ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Active participant not found in this meeting.",
         )
-    if target.role == "host":
+    if target.user_id == meeting.host_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Main host already has full host permissions.",
         )
 
-    # Ensure only one co-host at a time
     for p in meeting.participants:
         if p.role == "cohost" and p.id != target.id:
             p.role = "participant"
@@ -863,18 +932,20 @@ async def assign_cohost(
     target.role = "cohost"
     db.commit()
     db.refresh(target)
-    await _broadcast_participants(db, meeting.meeting_code)
-    return ParticipantOut.model_validate(target)
+    await _broadcast_participants(db, meeting.code)
+    return _to_participant_out(target, meeting)
 
 
 @app.get("/meetings/{meeting_code}/messages", response_model=list[ChatMessageOut])
 def list_chat_messages(
-    meeting_code: str, db: Session = Depends(get_db)
+    meeting_code: str,
+    db: Session = Depends(get_db),
+    _current_user: User = Depends(get_current_user),
 ) -> list[ChatMessageOut]:
     """Return chat messages for a meeting ordered chronologically."""
     meeting = _load_meeting_or_404(db, meeting_code)
     sorted_msgs = sorted(meeting.messages, key=lambda m: m.created_at)
-    return [ChatMessageOut.model_validate(m) for m in sorted_msgs]
+    return [_to_chat_out(m, meeting) for m in sorted_msgs]
 
 
 @app.post(
@@ -887,8 +958,9 @@ async def send_chat_message(
     payload: ChatMessageCreate,
     x_room_token: str | None = Header(default=None),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> ChatMessageOut:
-    """Send a chat message; host can always send, guests require chat_enabled and can_chat."""
+    """Send a chat message; host/co-host can always send, participants require chat_enabled and can_chat."""
     meeting = _load_meeting_or_404(db, meeting_code)
     if meeting.status == "ended":
         raise HTTPException(
@@ -909,31 +981,27 @@ async def send_chat_message(
             status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
         ) from exc
 
-    if claims.get("meeting_code") != meeting.meeting_code:
+    if claims.get("meeting_code") != meeting.code:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Token does not match this meeting.",
         )
 
     actor = db.get(Participant, claims.get("participant_id"))
-    if actor is None or actor.is_removed or actor.left_at is not None:
+    if (
+        actor is None
+        or actor.meeting_id != meeting.id
+        or actor.removed_at is not None
+        or actor.left_at is not None
+        or actor.user_id != current_user.id
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You are no longer active in this meeting.",
         )
 
-    acting_host = _acting_host_participant(meeting)
-    is_acting_host = (
-        (claims.get("role") == "host" and actor.role == "host")
-        or (
-            claims.get("role") == "cohost"
-            and actor.role == "cohost"
-            and acting_host is not None
-            and acting_host.id == actor.id
-        )
-    )
-
-    if not is_acting_host:
+    is_mod = meeting.host_id == current_user.id or actor.role == "cohost"
+    if not is_mod:
         if not meeting.chat_enabled:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -948,17 +1016,15 @@ async def send_chat_message(
     msg = ChatMessage(
         meeting_id=meeting.id,
         participant_id=actor.id,
-        sender_name=actor.display_name,
-        sender_role=actor.role,
-        content=payload.content,
+        body=payload.body,
     )
     db.add(msg)
     db.commit()
     db.refresh(msg)
 
-    out = ChatMessageOut.model_validate(msg)
+    out = _to_chat_out(msg, meeting)
     await manager.broadcast(
-        meeting.meeting_code,
+        meeting.code,
         {"type": "chat_message", "message": out.model_dump(mode="json")},
     )
     return out
@@ -971,15 +1037,15 @@ async def toggle_meeting_chat(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, bool]:
-    """Host-only: toggle chat_enabled for everyone in the meeting."""
+    """Host or co-host: toggle chat_enabled for everyone in the meeting."""
     meeting = _load_meeting_or_404(db, meeting_code)
-    _authorize_host_action(db, meeting, x_room_token, current_user)
+    _authorize_moderator(db, meeting, x_room_token, current_user)
 
     meeting.chat_enabled = not meeting.chat_enabled
     db.commit()
 
     await manager.broadcast(
-        meeting.meeting_code,
+        meeting.code,
         {"type": "chat_settings_update", "chat_enabled": meeting.chat_enabled},
     )
     return {"chat_enabled": meeting.chat_enabled}
@@ -996,22 +1062,22 @@ async def toggle_participant_chat(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> ParticipantOut:
-    """Host-only: enable or disable chat for a specific participant."""
+    """Host or co-host: enable or disable chat for a specific non-host participant."""
     meeting = _load_meeting_or_404(db, meeting_code)
-    _authorize_host_action(db, meeting, x_room_token, current_user)
+    _authorize_moderator(db, meeting, x_room_token, current_user)
 
     target = db.get(Participant, participant_id)
     if (
         target is None
         or target.meeting_id != meeting.id
-        or target.is_removed
+        or target.removed_at is not None
         or target.left_at is not None
     ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Active participant not found in this meeting.",
         )
-    if target.role == "host" and target.user_id == meeting.host_id:
+    if target.user_id == meeting.host_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot disable chat for the meeting host.",
@@ -1020,8 +1086,8 @@ async def toggle_participant_chat(
     target.can_chat = not target.can_chat
     db.commit()
     db.refresh(target)
-    await _broadcast_participants(db, meeting.meeting_code)
-    return ParticipantOut.model_validate(target)
+    await _broadcast_participants(db, meeting.code)
+    return _to_participant_out(target, meeting)
 
 
 @app.post(
@@ -1033,8 +1099,9 @@ async def toggle_participant_video(
     participant_id: int,
     x_room_token: str | None = Header(default=None),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> ParticipantOut:
-    """Toggle camera on/off for a participant; enforces host-level can_video block."""
+    """Toggle camera on/off; enforces host-level can_video block."""
     meeting = _load_meeting_or_404(db, meeting_code)
     if meeting.status == "ended":
         raise HTTPException(
@@ -1042,33 +1109,11 @@ async def toggle_participant_video(
             detail="Cannot modify camera in an ended meeting.",
         )
 
-    is_acting_host = False
-    if x_room_token:
-        try:
-            claims = verify_room_token(x_room_token)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
-            ) from exc
-        if claims.get("meeting_code") != meeting.meeting_code:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Token does not match this meeting.",
-            )
-        actor = db.get(Participant, claims.get("participant_id"))
-        if actor is None or actor.is_removed:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You were removed from this meeting.",
-            )
-        acting_host = _acting_host_participant(meeting)
-        is_acting_host = acting_host is not None and acting_host.id == actor.id
-
     target = db.get(Participant, participant_id)
     if (
         target is None
         or target.meeting_id != meeting.id
-        or target.is_removed
+        or target.removed_at is not None
         or target.left_at is not None
     ):
         raise HTTPException(
@@ -1076,7 +1121,22 @@ async def toggle_participant_video(
             detail="Active participant not found in this meeting.",
         )
 
-    if not target.is_video_on and not target.can_video and not is_acting_host:
+    is_mod = (
+        meeting.host_id == current_user.id
+        or any(
+            p.user_id == current_user.id and p.role == "cohost"
+            for p in _active_participants(meeting)
+        )
+    )
+    if target.user_id != current_user.id:
+        _authorize_moderator(db, meeting, x_room_token, current_user)
+        if target.user_id == meeting.host_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot modify the meeting host's camera.",
+            )
+
+    if not target.is_video_on and not target.can_video and not is_mod:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Your camera has been blocked by the host.",
@@ -1085,8 +1145,8 @@ async def toggle_participant_video(
     target.is_video_on = not target.is_video_on
     db.commit()
     db.refresh(target)
-    await _broadcast_participants(db, meeting.meeting_code)
-    return ParticipantOut.model_validate(target)
+    await _broadcast_participants(db, meeting.code)
+    return _to_participant_out(target, meeting)
 
 
 @app.post(
@@ -1100,27 +1160,32 @@ async def host_turn_camera_off(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> ParticipantOut:
-    """Host-only: turn off a participant's camera."""
+    """Host or co-host: turn off a non-host participant's camera."""
     meeting = _load_meeting_or_404(db, meeting_code)
-    _authorize_host_action(db, meeting, x_room_token, current_user)
+    _authorize_moderator(db, meeting, x_room_token, current_user)
 
     target = db.get(Participant, participant_id)
     if (
         target is None
         or target.meeting_id != meeting.id
-        or target.is_removed
+        or target.removed_at is not None
         or target.left_at is not None
     ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Active participant not found in this meeting.",
         )
+    if target.user_id == meeting.host_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot turn off the meeting host's camera.",
+        )
 
     target.is_video_on = False
     db.commit()
     db.refresh(target)
-    await _broadcast_participants(db, meeting.meeting_code)
-    return ParticipantOut.model_validate(target)
+    await _broadcast_participants(db, meeting.code)
+    return _to_participant_out(target, meeting)
 
 
 @app.post(
@@ -1134,22 +1199,22 @@ async def toggle_participant_video_permission(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> ParticipantOut:
-    """Host-only: block or allow a participant from turning on their camera."""
+    """Host or co-host: block or allow a non-host participant's camera."""
     meeting = _load_meeting_or_404(db, meeting_code)
-    _authorize_host_action(db, meeting, x_room_token, current_user)
+    _authorize_moderator(db, meeting, x_room_token, current_user)
 
     target = db.get(Participant, participant_id)
     if (
         target is None
         or target.meeting_id != meeting.id
-        or target.is_removed
+        or target.removed_at is not None
         or target.left_at is not None
     ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Active participant not found in this meeting.",
         )
-    if target.role == "host" and target.user_id == meeting.host_id:
+    if target.user_id == meeting.host_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot block camera for the meeting host.",
@@ -1160,8 +1225,8 @@ async def toggle_participant_video_permission(
         target.is_video_on = False
     db.commit()
     db.refresh(target)
-    await _broadcast_participants(db, meeting.meeting_code)
-    return ParticipantOut.model_validate(target)
+    await _broadcast_participants(db, meeting.code)
+    return _to_participant_out(target, meeting)
 
 
 @app.post("/meetings/{meeting_code}/end", response_model=MeetingOut)
@@ -1171,9 +1236,9 @@ async def end_meeting_for_all(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> MeetingOut:
-    """Allow host (or acting co-host when host is absent) to end a live meeting."""
+    """Host only: end a live meeting for everyone."""
     meeting = _load_meeting_or_404(db, meeting_code)
-    _authorize_host_action(db, meeting, x_room_token, current_user)
+    _authorize_moderator(db, meeting, x_room_token, current_user, require_host=True)
 
     if meeting.status != "live":
         raise HTTPException(
@@ -1189,44 +1254,78 @@ async def end_meeting_for_all(
             participant.left_at = now
     db.commit()
 
-    manager.clear_room_share(meeting.meeting_code)
-    manager.clear_room_whiteboard(meeting.meeting_code)
-    await manager.broadcast(meeting.meeting_code, {"type": "meeting_ended"})
-    refreshed = _load_meeting_or_404(db, meeting.meeting_code)
+    manager.clear_room_share(meeting.code)
+    manager.clear_room_whiteboard(meeting.code)
+    await manager.broadcast(meeting.code, {"type": "meeting_ended"})
+    refreshed = _load_meeting_or_404(db, meeting.code)
     return _to_meeting_out(refreshed)
 
 
 @app.get("/meetings/{meeting_code}", response_model=MeetingDetailOut)
 def get_meeting_details(
-    meeting_code: str, db: Session = Depends(get_db)
+    meeting_code: str,
+    db: Session = Depends(get_db),
+    _current_user: User = Depends(get_current_user),
 ) -> MeetingDetailOut:
     """Return full meeting details by 11-digit meeting_code (spaces/hyphens allowed)."""
     meeting = _load_meeting_or_404(db, meeting_code)
     return _to_meeting_detail_out(meeting)
 
 
-def _is_ws_host_or_acting_cohost(
+def _is_ws_moderator(
     meeting_code: str, participant_id: int, token_role: str | None
 ) -> bool:
-    """Verify host or acting-cohost authority using token role and current room state."""
-    if token_role == "host":
-        return True
-    if token_role != "cohost":
+    """Verify host or co-host authority using DB participant and meeting.host_id."""
+    if token_role not in ("host", "cohost"):
         return False
     db = SessionLocal()
     try:
-        stmt = (
-            select(Meeting)
-            .options(joinedload(Meeting.participants))
-            .where(Meeting.meeting_code == meeting_code)
-        )
-        meeting = db.scalars(stmt).unique().first()
+        meeting = db.scalars(
+            select(Meeting).where(Meeting.code == meeting_code)
+        ).first()
         if meeting is None:
             return False
-        acting = _acting_host_participant(meeting)
-        return acting is not None and acting.id == participant_id
+        participant = db.get(Participant, participant_id)
+        if (
+            participant is None
+            or participant.meeting_id != meeting.id
+            or participant.removed_at is not None
+        ):
+            return False
+        return participant.user_id == meeting.host_id or participant.role == "cohost"
     finally:
         db.close()
+
+
+async def _is_ws_moderator_cached(
+    websocket: WebSocket,
+    meeting_code: str,
+    participant_id: int,
+    token_role: str | None,
+) -> bool:
+    """Verify moderator authority off the event loop, cached on websocket.state for 5s."""
+    now = time.monotonic()
+    cached = getattr(websocket.state, "ws_mod_cache", None)
+    if (
+        cached is not None
+        and cached[0] == meeting_code
+        and cached[1] == participant_id
+        and cached[2] == token_role
+        and now - cached[4] < 5.0
+    ):
+        return bool(cached[3])
+
+    is_mod = await run_in_threadpool(
+        _is_ws_moderator, meeting_code, participant_id, token_role
+    )
+    websocket.state.ws_mod_cache = (
+        meeting_code,
+        participant_id,
+        token_role,
+        is_mod,
+        now,
+    )
+    return is_mod
 
 
 async def _handle_share_ws_message(
@@ -1238,29 +1337,25 @@ async def _handle_share_ws_message(
 ) -> None:
     """Process screen-share control messages with token-derived identity and role."""
     msg_type = data.get("type")
-    is_host = _is_ws_host_or_acting_cohost(
-        meeting_code, participant_id, token_role
-    )
+    is_mod = _is_ws_moderator(meeting_code, participant_id, token_role)
     state = manager.share_states.setdefault(
         meeting_code,
         {"sharer_id": None, "allowed_ids": set(), "pending_ids": set()},
     )
 
     if msg_type == "share_request":
-        if is_host or participant_id in state["allowed_ids"]:
+        if is_mod or participant_id in state["allowed_ids"]:
             return
         state["pending_ids"].add(participant_id)
-        await manager.broadcast(
-            meeting_code, manager.get_share_state(meeting_code)
-        )
+        await manager.broadcast(meeting_code, manager.get_share_state(meeting_code))
         return
 
     if msg_type in ("share_approve", "share_deny", "share_revoke"):
-        if not is_host:
+        if not is_mod:
             await websocket.send_json(
                 {
                     "type": "share_error",
-                    "detail": "Host permission required for screen share controls.",
+                    "detail": "Host or co-host permission required for screen share controls.",
                 }
             )
             return
@@ -1279,13 +1374,11 @@ async def _handle_share_ws_message(
             state["allowed_ids"].discard(target_id)
             if msg_type == "share_revoke" and state["sharer_id"] == target_id:
                 state["sharer_id"] = None
-        await manager.broadcast(
-            meeting_code, manager.get_share_state(meeting_code)
-        )
+        await manager.broadcast(meeting_code, manager.get_share_state(meeting_code))
         return
 
     if msg_type == "share_start":
-        if not is_host and participant_id not in state["allowed_ids"]:
+        if not is_mod and participant_id not in state["allowed_ids"]:
             await websocket.send_json(
                 {
                     "type": "share_error",
@@ -1295,7 +1388,7 @@ async def _handle_share_ws_message(
             return
         current_sharer = state["sharer_id"]
         if current_sharer is not None and current_sharer != participant_id:
-            if not is_host:
+            if not is_mod:
                 await websocket.send_json(
                     {
                         "type": "share_error",
@@ -1305,13 +1398,11 @@ async def _handle_share_ws_message(
                 return
         state["pending_ids"].discard(participant_id)
         state["sharer_id"] = participant_id
-        await manager.broadcast(
-            meeting_code, manager.get_share_state(meeting_code)
-        )
+        await manager.broadcast(meeting_code, manager.get_share_state(meeting_code))
         return
 
     if msg_type == "share_stop":
-        if state["sharer_id"] != participant_id and not is_host:
+        if state["sharer_id"] != participant_id and not is_mod:
             await websocket.send_json(
                 {
                     "type": "share_error",
@@ -1320,9 +1411,7 @@ async def _handle_share_ws_message(
             )
             return
         state["sharer_id"] = None
-        await manager.broadcast(
-            meeting_code, manager.get_share_state(meeting_code)
-        )
+        await manager.broadcast(meeting_code, manager.get_share_state(meeting_code))
 
 
 MAX_WHITEBOARD_STROKES = 500
@@ -1380,12 +1469,14 @@ async def _handle_whiteboard_ws_message(
     token_role: str | None,
     data: dict,
 ) -> None:
-    """Process whiteboard messages; only host/acting co-host can mutate."""
-    if not _is_ws_host_or_acting_cohost(meeting_code, participant_id, token_role):
+    """Process whiteboard messages; only host/co-host can mutate."""
+    if not await _is_ws_moderator_cached(
+        websocket, meeting_code, participant_id, token_role
+    ):
         await websocket.send_json(
             {
                 "type": "whiteboard_error",
-                "detail": "Only the host can use the whiteboard.",
+                "detail": "Only the host or co-host can use the whiteboard.",
             }
         )
         return
@@ -1454,7 +1545,7 @@ async def meeting_websocket(
     meeting_code: str,
     token: str = Query(...),
 ) -> None:
-    """Stream live participant join/leave updates for a meeting room."""
+    """Stream live participant join/leave updates, signaling, share, and whiteboard state."""
     origin = websocket.headers.get("origin")
     if origin and origin.rstrip("/") not in ALLOWED_ORIGINS:
         await websocket.close(code=4003)
@@ -1472,12 +1563,20 @@ async def meeting_websocket(
         return
 
     participant_id = int(claims["participant_id"])
+    token_user_id = str(claims.get("user_id") or "").strip()
     token_role = claims.get("role")
+    if not token_user_id:
+        await websocket.close(code=4001)
+        return
 
     db = SessionLocal()
     try:
         participant = db.get(Participant, participant_id)
-        if participant is None or participant.is_removed:
+        if (
+            participant is None
+            or participant.removed_at is not None
+            or participant.user_id != token_user_id
+        ):
             await websocket.close(code=4003)
             return
         if participant.left_at is not None:

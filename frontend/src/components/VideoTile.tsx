@@ -12,6 +12,8 @@ interface VideoTileProps {
   isLocal?: boolean;
   connectionState?: string;
   onAudioBlocked?: () => void;
+  onAudioPlayError?: (error: string | null) => void;
+  onAudioPausedChange?: (paused: boolean | null) => void;
 }
 
 export function VideoTile({
@@ -23,14 +25,26 @@ export function VideoTile({
   isLocal = false,
   connectionState,
   onAudioBlocked,
+  onAudioPlayError,
+  onAudioPausedChange,
 }: VideoTileProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const onAudioBlockedRef = useRef(onAudioBlocked);
+  const onAudioPlayErrorRef = useRef(onAudioPlayError);
+  const onAudioPausedChangeRef = useRef(onAudioPausedChange);
 
   useEffect(() => {
     onAudioBlockedRef.current = onAudioBlocked;
   }, [onAudioBlocked]);
+
+  useEffect(() => {
+    onAudioPlayErrorRef.current = onAudioPlayError;
+  }, [onAudioPlayError]);
+
+  useEffect(() => {
+    onAudioPausedChangeRef.current = onAudioPausedChange;
+  }, [onAudioPausedChange]);
 
   const hasVideo = Boolean(
     isVideoOn && stream && stream.getVideoTracks().length > 0
@@ -46,23 +60,101 @@ export function VideoTile({
     el.play().catch(() => {});
   }, [stream, hasVideo]);
 
-  // Dedicated audio element for remote participants
+  // Dedicated audio element for remote participants (audio tracks only)
   useEffect(() => {
     if (isLocal) return;
     const el = audioRef.current;
-    if (!el || !stream) return;
-    if (el.srcObject !== stream) {
-      el.srcObject = stream;
+    if (!el || !stream) {
+      onAudioPausedChangeRef.current?.(null);
+      return;
     }
-    el.play().catch((err: unknown) => {
+    const audioTracks = stream.getAudioTracks();
+    if (audioTracks.length === 0) {
+      el.srcObject = null;
+      onAudioPausedChangeRef.current?.(null);
+      return;
+    }
+    el.muted = false;
+    el.volume = 1;
+    const nextIds = audioTracks.map((t) => t.id).join(",");
+    const prevIds =
+      el.srcObject instanceof MediaStream
+        ? el.srcObject.getAudioTracks().map((t) => t.id).join(",")
+        : "";
+    if (prevIds !== nextIds) {
+      el.srcObject = new MediaStream(audioTracks);
+      console.log("[AudioTest][Playback] attach remote audio", {
+        name,
+        tracks: audioTracks.map((t) => ({
+          id: t.id,
+          readyState: t.readyState,
+          enabled: t.enabled,
+          muted: t.muted,
+        })),
+      });
+    }
+
+    const syncPausedState = () => {
+      onAudioPausedChangeRef.current?.(el.paused);
+    };
+
+    const reportPlayError = (err: unknown) => {
+      syncPausedState();
+      const msg =
+        err instanceof DOMException
+          ? `${err.name}: ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : "Audio play() failed";
+      console.warn("[AudioTest][Playback] play() failed", { name, msg });
+      onAudioPlayErrorRef.current?.(msg);
       if (err instanceof DOMException && err.name === "NotAllowedError") {
         onAudioBlockedRef.current?.();
       }
-    });
+    };
+
+    const resumeIfPaused = () => {
+      if (!el.paused) return;
+      el.play()
+        .then(() => {
+          syncPausedState();
+          onAudioPlayErrorRef.current?.(null);
+        })
+        .catch(reportPlayError);
+    };
+
+    el.play()
+      .then(() => {
+        console.log("[AudioTest][Playback] play() ok", {
+          name,
+          paused: el.paused,
+        });
+        syncPausedState();
+        onAudioPlayErrorRef.current?.(null);
+      })
+      .catch(reportPlayError);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        resumeIfPaused();
+      }
+    };
+    el.addEventListener("play", syncPausedState);
+    el.addEventListener("pause", syncPausedState);
+    el.addEventListener("ended", syncPausedState);
+    window.addEventListener("pointerup", resumeIfPaused);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      el.removeEventListener("play", syncPausedState);
+      el.removeEventListener("pause", syncPausedState);
+      el.removeEventListener("ended", syncPausedState);
+      window.removeEventListener("pointerup", resumeIfPaused);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [isLocal, stream]);
 
   return (
-    <div className="relative flex h-52 w-full items-center justify-center overflow-hidden rounded-2xl border border-white/15 bg-black/60">
+    <div className="relative flex h-full min-h-[190px] w-full items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-[#1a1a1a]">
       {/* Always mount remote audio when stream exists, independent of camera state */}
       {!isLocal && stream && <audio ref={audioRef} autoPlay playsInline />}
 
@@ -76,30 +168,65 @@ export function VideoTile({
         />
       ) : (
         <div className="flex flex-col items-center">
-          <span className="flex h-16 w-16 items-center justify-center rounded-full bg-brand-blue text-lg font-bold text-white shadow-md">
+          <span className="flex h-20 w-20 items-center justify-center rounded-full bg-[#0B5CFF] text-xl font-bold text-white shadow-md">
             {getInitials(name)}
           </span>
-          <span className="mt-2 text-[11px] text-white/65">
-            {!isLocal && connectionState && connectionState !== "connected"
-              ? `Connecting (${connectionState})...`
-              : "Camera off"}
-          </span>
+          {!isLocal && connectionState && connectionState !== "connected" && (
+            <span className="mt-2.5 text-[11px] text-white/60">
+              Connecting ({connectionState})...
+            </span>
+          )}
         </div>
       )}
 
-      <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">
-        <span className="truncate rounded-md bg-black/65 px-2.5 py-1 text-[11px] font-medium text-white">
+      {/* Zoom-style bottom-left name & mic status pill */}
+      <div className="absolute bottom-2.5 left-2.5 flex max-w-[calc(100%-1.25rem)] items-center gap-1.5 rounded-md bg-black/65 px-2.5 py-1 text-xs font-medium text-white backdrop-blur-xs">
+        {isMuted ? (
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            className="shrink-0 text-red-400"
+            aria-hidden="true"
+          >
+            <path
+              d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z"
+              stroke="currentColor"
+              strokeWidth="2"
+            />
+            <path
+              d="M19 11a7 7 0 0 1-14 0M12 18v4M3 3l18 18"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+            />
+          </svg>
+        ) : (
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            className="shrink-0 text-emerald-400"
+            aria-hidden="true"
+          >
+            <path
+              d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z"
+              stroke="currentColor"
+              strokeWidth="2"
+            />
+            <path
+              d="M19 11a7 7 0 0 1-14 0M12 18v4"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+            />
+          </svg>
+        )}
+        <span className="truncate">
           {name}
-          {roleLabel ? ` · ${roleLabel}` : ""}
-        </span>
-        <span
-          className={`shrink-0 rounded-md px-2 py-0.5 text-[10px] font-semibold ${
-            isMuted
-              ? "bg-red-600/85 text-white"
-              : "bg-emerald-600/85 text-white"
-          }`}
-        >
-          {isMuted ? "Muted" : "Mic On"}
+          {roleLabel ? ` (${roleLabel})` : ""}
         </span>
       </div>
     </div>

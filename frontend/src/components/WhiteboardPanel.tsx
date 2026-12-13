@@ -29,19 +29,20 @@ const PEN_COLORS = [
 
 const PEN_WIDTHS = [2, 4, 8, 14] as const;
 const BATCH_INTERVAL_MS = 40;
+const LOGICAL_WIDTH = 1600;
+const LOGICAL_HEIGHT = 900;
+const LOGICAL_ASPECT = LOGICAL_WIDTH / LOGICAL_HEIGHT;
 
 function drawStroke(
   ctx: CanvasRenderingContext2D,
-  stroke: WhiteboardStroke,
-  width: number,
-  height: number
+  stroke: WhiteboardStroke
 ) {
   if (stroke.points.length === 0) return;
 
   ctx.save();
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
-  const scaledWidth = Math.max(1, (stroke.width * width) / 960);
+  const scaledWidth = Math.max(1, (stroke.width * LOGICAL_WIDTH) / 960);
   ctx.lineWidth = stroke.tool === "eraser" ? scaledWidth * 2.2 : scaledWidth;
 
   if (stroke.tool === "eraser") {
@@ -57,7 +58,13 @@ function drawStroke(
   if (stroke.points.length === 1) {
     const [nx, ny] = stroke.points[0];
     ctx.beginPath();
-    ctx.arc(nx * width, ny * height, ctx.lineWidth / 2, 0, Math.PI * 2);
+    ctx.arc(
+      nx * LOGICAL_WIDTH,
+      ny * LOGICAL_HEIGHT,
+      ctx.lineWidth / 2,
+      0,
+      Math.PI * 2
+    );
     ctx.fill();
     ctx.restore();
     return;
@@ -65,10 +72,10 @@ function drawStroke(
 
   ctx.beginPath();
   const [startX, startY] = stroke.points[0];
-  ctx.moveTo(startX * width, startY * height);
+  ctx.moveTo(startX * LOGICAL_WIDTH, startY * LOGICAL_HEIGHT);
   for (let i = 1; i < stroke.points.length; i += 1) {
     const [nx, ny] = stroke.points[i];
-    ctx.lineTo(nx * width, ny * height);
+    ctx.lineTo(nx * LOGICAL_WIDTH, ny * LOGICAL_HEIGHT);
   }
   ctx.stroke();
   ctx.restore();
@@ -95,23 +102,23 @@ export function WhiteboardPanel({
 
   const renderCanvas = useCallback(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || canvas.width === 0 || canvas.height === 0) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const dpr = window.devicePixelRatio || 1;
-    const cssWidth = canvas.width / dpr;
-    const cssHeight = canvas.height / dpr;
+    const scaleX = canvas.width / LOGICAL_WIDTH;
+    const scaleY = canvas.height / LOGICAL_HEIGHT;
 
     ctx.save();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, cssWidth, cssHeight);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
 
     for (const stroke of strokes) {
-      drawStroke(ctx, stroke, cssWidth, cssHeight);
+      drawStroke(ctx, stroke);
     }
     if (activeStrokeRef.current) {
-      drawStroke(ctx, activeStrokeRef.current, cssWidth, cssHeight);
+      drawStroke(ctx, activeStrokeRef.current);
     }
     ctx.restore();
   }, [strokes]);
@@ -124,16 +131,35 @@ export function WhiteboardPanel({
     const resize = () => {
       const rect = container.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
+
+      let boardW = rect.width;
+      let boardH = boardW / LOGICAL_ASPECT;
+      if (boardH > rect.height) {
+        boardH = rect.height;
+        boardW = boardH * LOGICAL_ASPECT;
+      }
+
+      const cssW = Math.max(1, Math.floor(boardW));
+      const cssH = Math.max(1, Math.floor(boardH));
       const dpr = window.devicePixelRatio || 1;
-      canvas.width = Math.round(rect.width * dpr);
-      canvas.height = Math.round(rect.height * dpr);
+
+      canvas.style.width = `${cssW}px`;
+      canvas.style.height = `${cssH}px`;
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
       renderCanvas();
     };
 
     resize();
     const observer = new ResizeObserver(resize);
     observer.observe(container);
-    return () => observer.disconnect();
+    window.addEventListener("resize", resize);
+    window.addEventListener("orientationchange", resize);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", resize);
+      window.removeEventListener("orientationchange", resize);
+    };
   }, [renderCanvas]);
 
   useEffect(() => {
@@ -220,7 +246,7 @@ export function WhiteboardPanel({
   };
 
   return (
-    <div className="overflow-hidden rounded-2xl border border-white/15 bg-black/80">
+    <div className="shrink-0 overflow-hidden rounded-2xl border border-white/15 bg-black/80">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-2.5">
         <div className="flex items-center gap-2">
           <span className="text-xs font-semibold text-sky-200">Whiteboard</span>
@@ -325,7 +351,7 @@ export function WhiteboardPanel({
 
       <div
         ref={containerRef}
-        className="relative aspect-video w-full bg-slate-950"
+        className="relative flex h-[46vh] min-h-[220px] max-h-[65vh] w-full items-center justify-center overflow-hidden bg-black"
       >
         <canvas
           ref={canvasRef}
@@ -333,7 +359,7 @@ export function WhiteboardPanel({
           onPointerMove={handlePointerMove}
           onPointerUp={finishStroke}
           onPointerCancel={finishStroke}
-          className={`h-full w-full touch-none ${
+          className={`block touch-none bg-slate-950 ${
             canEdit ? "cursor-crosshair" : "pointer-events-none"
           }`}
         />

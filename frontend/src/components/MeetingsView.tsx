@@ -1,14 +1,20 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
+import { JoinModal } from "@/components/JoinModal";
 import { MeetingCard } from "@/components/MeetingCard";
+import { NewMeetingModal } from "@/components/NewMeetingModal";
+import { ScheduleModal } from "@/components/ScheduleModal";
 import { ServerWakeupBanner } from "@/components/ServerWakeupBanner";
 import {
+  ApiError,
   getLiveMeetings,
   getRecentMeetings,
   getUpcomingMeetings,
   type Meeting,
 } from "@/lib/api";
+import { getAuthSession } from "@/lib/auth";
 
 type TabFilter = "all" | "live" | "upcoming" | "recent";
 
@@ -67,32 +73,51 @@ export function MeetingsView() {
   const [upcomingMeetings, setUpcomingMeetings] = useState<Meeting[]>([]);
   const [recentMeetings, setRecentMeetings] = useState<Meeting[]>([]);
   const [loading, setLoading] = useState(true);
+  const [needsLogin, setNeedsLogin] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<TabFilter>("all");
+  const [newMeetingOpen, setNewMeetingOpen] = useState(false);
+  const [joinOpen, setJoinOpen] = useState(false);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
 
   const fetchMeetings = useCallback(async () => {
+    if (!getAuthSession()) {
+      return {
+        needsLogin: true,
+        live: [] as Meeting[],
+        upcoming: [] as Meeting[],
+        recent: [] as Meeting[],
+      };
+    }
     const [live, upcoming, recent] = await Promise.all([
       getLiveMeetings(),
       getUpcomingMeetings(),
       getRecentMeetings(),
     ]);
-    return { live, upcoming, recent };
+    return { needsLogin: false, live, upcoming, recent };
   }, []);
 
   const handleRetry = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const { live, upcoming, recent } = await fetchMeetings();
+      const { needsLogin: loginRequired, live, upcoming, recent } =
+        await fetchMeetings();
+      setNeedsLogin(loginRequired);
       setLiveMeetings(live);
       setUpcomingMeetings(upcoming);
       setRecentMeetings(recent);
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Unable to load meetings from the backend."
-      );
+      if (err instanceof ApiError && err.status === 401) {
+        setNeedsLogin(true);
+        setError(null);
+      } else {
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Unable to load meetings from the backend."
+        );
+      }
     } finally {
       setLoading(false);
     }
@@ -101,8 +126,9 @@ export function MeetingsView() {
   useEffect(() => {
     let active = true;
     fetchMeetings()
-      .then(({ live, upcoming, recent }) => {
+      .then(({ needsLogin: loginRequired, live, upcoming, recent }) => {
         if (!active) return;
+        setNeedsLogin(loginRequired);
         setLiveMeetings(live);
         setUpcomingMeetings(upcoming);
         setRecentMeetings(recent);
@@ -110,11 +136,16 @@ export function MeetingsView() {
       })
       .catch((err) => {
         if (!active) return;
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Unable to load meetings from the backend."
-        );
+        if (err instanceof ApiError && err.status === 401) {
+          setNeedsLogin(true);
+          setError(null);
+        } else {
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Unable to load meetings from the backend."
+          );
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -147,8 +178,35 @@ export function MeetingsView() {
           </p>
         </div>
 
-        <div
-          role="tablist"
+        <div className="flex flex-wrap items-center gap-2">
+          {!needsLogin && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setNewMeetingOpen(true)}
+                className="rounded-xl bg-brand-orange px-3.5 py-2 text-xs font-semibold text-white hover:bg-brand-orange-hover"
+              >
+                New Meeting
+              </button>
+              <button
+                type="button"
+                onClick={() => setJoinOpen(true)}
+                className="rounded-xl border border-border-default bg-surface-card px-3.5 py-2 text-xs font-semibold text-text-primary hover:bg-surface-page"
+              >
+                Join
+              </button>
+              <button
+                type="button"
+                onClick={() => setScheduleOpen(true)}
+                className="rounded-xl bg-brand-blue px-3.5 py-2 text-xs font-semibold text-white hover:bg-brand-blue-hover"
+              >
+                Schedule
+              </button>
+            </div>
+          )}
+
+          <div
+            role="tablist"
           aria-label="Filter meetings"
           className="inline-flex flex-wrap gap-1 rounded-xl border border-border-default bg-surface-card p-1"
         >
@@ -182,12 +240,38 @@ export function MeetingsView() {
               </button>
             );
           })}
+          </div>
         </div>
       </div>
 
       <ServerWakeupBanner loading={loading} />
 
-      {error && (
+      {needsLogin ? (
+        <div className="rounded-2xl border border-border-default bg-surface-card p-8 text-center shadow-xs">
+          <h2 className="text-lg font-semibold text-text-primary">
+            Sign in to view your meetings
+          </h2>
+          <p className="mt-1 text-sm text-text-secondary">
+            Your live, upcoming, and past meetings are private to your account.
+          </p>
+          <div className="mt-5 flex justify-center gap-3">
+            <Link
+              href="/login?next=%2Fmeetings"
+              className="rounded-xl bg-brand-blue px-4 py-2 text-xs font-semibold text-white hover:bg-brand-blue-hover"
+            >
+              Sign In
+            </Link>
+            <Link
+              href="/signup?next=%2Fmeetings"
+              className="rounded-xl border border-border-default px-4 py-2 text-xs font-semibold text-text-primary hover:bg-surface-page"
+            >
+              Sign Up
+            </Link>
+          </div>
+        </div>
+      ) : (
+        <>
+          {error && (
         <div
           role="alert"
           className="mb-6 flex flex-col items-start justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 sm:flex-row sm:items-center"
@@ -259,6 +343,19 @@ export function MeetingsView() {
           emptyMessage="No recent meetings found."
         />
       )}
+        </>
+      )}
+
+      <NewMeetingModal
+        open={newMeetingOpen}
+        onClose={() => setNewMeetingOpen(false)}
+      />
+      <JoinModal open={joinOpen} onClose={() => setJoinOpen(false)} />
+      <ScheduleModal
+        open={scheduleOpen}
+        onClose={() => setScheduleOpen(false)}
+        onScheduled={handleRetry}
+      />
     </div>
   );
 }
