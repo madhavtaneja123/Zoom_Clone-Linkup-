@@ -1,12 +1,15 @@
 import Link from "next/link";
 
-const FOOTER_COLUMNS = [
+const FOOTER_COLUMNS: ReadonlyArray<{
+  heading: string;
+  links: ReadonlyArray<{ label: string; href: string | null }>;
+}> = [
   {
     heading: "Products",
     links: [
-      { label: "Meetings", href: "/meetings" },
-      { label: "Whiteboard", href: "/meetings" },
-      { label: "Scheduler", href: "/meetings" },
+      { label: "Meetings", href: null },
+      { label: "Whiteboard", href: null },
+      { label: "Scheduler", href: null },
     ],
   },
   {
@@ -26,12 +29,9 @@ const FOOTER_COLUMNS = [
   },
   {
     heading: "Support",
-    links: [
-      { label: "Contact Us", href: "/contact" },
-      { label: "Support", href: "/contact" },
-    ],
+    links: [{ label: "Contact Us", href: "/contact" }],
   },
-] as const;
+];
 
 export function Footer() {
   return (
@@ -58,12 +58,18 @@ export function Footer() {
                 <ul className="mt-1.5 space-y-1">
                   {col.links.map((item) => (
                     <li key={item.label}>
-                      <Link
-                        href={item.href}
-                        className="text-xs text-white/70 transition-colors hover:text-white"
-                      >
-                        {item.label}
-                      </Link>
+                      {item.href ? (
+                        <Link
+                          href={item.href}
+                          className="text-xs text-white/70 transition-colors hover:text-white"
+                        >
+                          {item.label}
+                        </Link>
+                      ) : (
+                        <span className="cursor-default text-xs text-white/70">
+                          {item.label}
+                        </span>
+                      )}
                     </li>
                   ))}
                 </ul>

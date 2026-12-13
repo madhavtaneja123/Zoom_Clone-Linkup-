@@ -119,15 +119,13 @@ export function Navbar() {
               {openMenu === "products" && (
                 <div className="absolute left-0 mt-2 w-64 rounded-xl border border-border-default bg-surface-card p-2 text-text-primary shadow-xl">
                   {PRODUCT_APPS.map((app) => (
-                    <Link
+                    <div
                       key={app.name}
-                      href={app.href}
-                      onClick={() => setOpenMenu(null)}
-                      className="flex items-center justify-between rounded-lg px-3 py-2 text-sm hover:bg-surface-page"
+                      className="flex cursor-default items-center justify-between rounded-lg px-3 py-2 text-sm"
                     >
                       <span className="font-medium">{app.name}</span>
                       <span className="text-xs text-text-secondary">{app.desc}</span>
-                    </Link>
+                    </div>
                   ))}
                 </div>
               )}
@@ -280,12 +278,9 @@ export function Navbar() {
                 </p>
                 <div className="grid grid-cols-2 gap-1.5">
                   {PRODUCT_APPS.map((app) => (
-                    <Link
+                    <div
                       key={app.name}
-                      href={app.href}
-                      role="menuitem"
-                      onClick={() => setOpenMenu(null)}
-                      className="flex flex-col items-start rounded-lg p-2.5 text-left transition-colors hover:bg-surface-page"
+                      className="flex cursor-default flex-col items-start rounded-lg p-2.5 text-left"
                     >
                       <span className="flex w-full items-center justify-between text-sm font-medium text-text-primary">
                         {app.name}
@@ -293,7 +288,7 @@ export function Navbar() {
                       <span className="mt-0.5 text-xs text-text-secondary">
                         {app.desc}
                       </span>
-                    </Link>
+                    </div>
                   ))}
                 </div>
               </div>
